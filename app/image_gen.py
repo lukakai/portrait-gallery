@@ -7,7 +7,14 @@ import subprocess
 import sys
 from typing import Optional
 
-from settings import build_child_env, configured_python, image_process_timeout, resolve_image_dir
+from settings import (
+    build_child_env,
+    configured_python,
+    image_process_timeout,
+    resolve_image_dir,
+    resolve_image_spool_dir,
+)
+from image_spool import ImageSpool
 
 logger = logging.getLogger(__name__)
 
@@ -30,19 +37,29 @@ class ImageGenerator:
         self.config_path = config_path
         self.python_executable = python_executable or configured_python(self.config) or sys.executable
         self.default_engine = default_engine or self.config.get("image_gen", {}).get("default_engine", "gptimage")
-        self.output_dir = resolve_image_dir(self.config, data_dir)
-        os.makedirs(self.output_dir, exist_ok=True)
+        self.gallery_dir = resolve_image_dir(self.config, data_dir)
+        self.output_dir = resolve_image_spool_dir(self.config, data_dir)
+        self.spool = ImageSpool(self.data_dir, self.gallery_dir, self.config)
+        ready, error = self.spool.storage_status()
+        if not ready:
+            logger.warning("本地图片暂存不可用: %s", error)
 
     @property
     def generate_script(self) -> str:
         return os.path.join(self.script_dir, "generate.py")
 
     def set_output_dir(self, output_dir: str):
-        self.output_dir = os.path.abspath(os.path.expanduser(output_dir))
-        os.makedirs(self.output_dir, exist_ok=True)
+        self.gallery_dir = os.path.abspath(os.path.expanduser(output_dir))
+        self.spool = ImageSpool(self.data_dir, self.gallery_dir, self.config)
+        ready, error = self.spool.storage_status()
+        if not ready:
+            logger.warning("本地图片暂存不可用: %s", error)
 
     def build_env(self, extra: Optional[dict[str, str]] = None) -> dict[str, str]:
-        merged = {"ZHUZHU_MEDIA_DIR": self.output_dir}
+        merged = {
+            "ZHUZHU_MEDIA_DIR": self.output_dir,
+            "ZHUZHU_GALLERY_DIR": self.gallery_dir,
+        }
         if extra:
             merged.update(extra)
         return build_child_env(self.config, self.config_path, self.data_dir, merged)
@@ -125,6 +142,11 @@ class ImageGenerator:
         xiaohongshu_outfit_reference: bool = False,
     ) -> Optional[str]:
         """生成图片，返回图片文件名（相对路径）（异步，不阻塞事件循环）"""
+        storage_ready, storage_error = self.spool.storage_status()
+        if not storage_ready:
+            logger.error("已阻止生图：本地图片暂存不可用，未调用上游 API: %s", storage_error)
+            return None
+
         engine = engine or self.default_engine
         if not timeout:
             timeout = image_process_timeout(self.config, with_reference_fallback=bool(style or ref_image or ref_images))
@@ -197,13 +219,21 @@ class ImageGenerator:
                     output_path = line.strip()
 
             fallback_transition = self._fallback_transition(result.stderr)
-            if output_path and os.path.exists(output_path):
+            filename = os.path.basename(output_path or "")
+            available_path = next(
+                (
+                    candidate
+                    for candidate in (
+                        output_path,
+                        os.path.join(self.output_dir, filename) if filename else "",
+                        os.path.join(self.gallery_dir, filename) if filename else "",
+                    )
+                    if candidate and os.path.exists(candidate)
+                ),
+                "",
+            )
+            if filename and available_path:
                 # 复制到 gallery 目录
-                filename = os.path.basename(output_path)
-                dest = os.path.join(self.output_dir, filename)
-                if output_path != dest:
-                    import shutil
-                    shutil.copy2(output_path, dest)
                 if fallback_transition:
                     failed_engine, actual_engine = fallback_transition
                     logger.warning(

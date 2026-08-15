@@ -31,6 +31,8 @@ DEFAULT_IMAGE_HOST_SUFFIXES = (
 )
 DEFAULT_SEARCH_RESULTS = 30
 MAX_SEARCH_RESULTS = 50
+SEARCH_ATTEMPT_TIMEOUT_SECONDS = 20
+SEARCH_MAX_ATTEMPTS = 2
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 MAX_REDIRECTS = 3
 TRUSTED_PROXY_SYNTHETIC_NETWORKS = (
@@ -345,31 +347,31 @@ class XiaohongshuClient:
             raise XiaohongshuError("invalid_max_results", "搜索数量必须是 1 到 50 的整数。", status=400) from exc
         if not 1 <= max_results <= MAX_SEARCH_RESULTS:
             raise XiaohongshuError("invalid_max_results", "搜索数量必须是 1 到 50 的整数。", status=400)
-        try:
-            data = await self._request(
-                "POST",
-                "/api/v1/feeds/search",
-                json_body={
-                    "keyword": keyword,
-                    "max_results": max_results,
-                },
-                timeout_seconds=70,
-            )
-        except XiaohongshuError as exc:
-            # 上游业务错误（如反爬拦截）不重启进程重试，只对服务不可用/超时兜底
-            if exc.code not in {"request_timeout", "service_unavailable"}:
-                raise
-            await self.close()
-            await asyncio.sleep(0.5)
-            data = await self._request(
-                "POST",
-                "/api/v1/feeds/search",
-                json_body={
-                    "keyword": keyword,
-                    "max_results": max_results,
-                },
-                timeout_seconds=70,
-            )
+        request_body = {
+            "keyword": keyword,
+            "max_results": max_results,
+        }
+        data = {}
+        for attempt in range(1, SEARCH_MAX_ATTEMPTS + 1):
+            try:
+                data = await self._request(
+                    "POST",
+                    "/api/v1/feeds/search",
+                    json_body=request_body,
+                    timeout_seconds=SEARCH_ATTEMPT_TIMEOUT_SECONDS,
+                )
+                break
+            except XiaohongshuError as exc:
+                if (
+                    exc.code not in {"request_timeout", "service_unavailable"}
+                    or attempt >= SEARCH_MAX_ATTEMPTS
+                ):
+                    raise
+                # A healthy search normally completes in a few seconds. Once the
+                # browser automation stalls, restarting it quickly is more useful
+                # than spending the whole daily-selection budget on one request.
+                await self.close()
+                await asyncio.sleep(0.5 * attempt)
         feeds = data.get("feeds") if isinstance(data.get("feeds"), list) else []
         results = []
         for feed in feeds:

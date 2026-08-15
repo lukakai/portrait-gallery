@@ -24,6 +24,7 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 from store import ImageMetadataStore, LockedJsonDictStore, ScheduleStore
+from image_spool import ImageSpool, atomic_write_bytes
 from text_repair import repair_mojibake_text
 from characters import NATURAL_FACE_SHAPE_GUARD, sanitize_daily_image_prompt, sanitize_image_prompt
 from settings import (
@@ -181,7 +182,9 @@ _DATA_DIR = Path(
 ).expanduser().resolve()
 
 WORKSPACE_MEDIA = str(Path(os.getenv("ZHUZHU_MEDIA_DIR") or (_DATA_DIR / "images")).expanduser().resolve())
-SECRETARY_GALLERY_DIR = WORKSPACE_MEDIA
+SECRETARY_GALLERY_DIR = str(
+    Path(os.getenv("ZHUZHU_GALLERY_DIR") or WORKSPACE_MEDIA).expanduser().resolve()
+)
 SECRETARY_SCHEDULE_PATH = str(_DATA_DIR / "schedule_data.json")
 META_PATH = str(_DATA_DIR / "image_metadata.json")
 CONFIG_PATH = str(_DATA_DIR / "plugin_config.json")
@@ -1296,8 +1299,7 @@ def save_image(img_data: bytes, theme: str, model_name: str, style: Optional[str
     filename = f"{label}{style_part}_{short_id}_{ts}.{ext}"
     path = os.path.join(WORKSPACE_MEDIA, filename)
 
-    with open(path, "wb") as f:
-        f.write(img_data)
+    path = atomic_write_bytes(WORKSPACE_MEDIA, filename, img_data)
 
     return path, filename, ts
 
@@ -1544,7 +1546,7 @@ def sync_to_gallery(path: str, filename: str, theme: str, style: Optional[str] =
                     requested_generation_mode: str = "", ref_image: str = "",
                     requested_ref_image: str = "",
                     fallback_used: bool = False, schedule_date: str = ""):
-    """Sync generated image to Docker portrait gallery (18889).
+    """Queue a generated image locally, then sync it to gallery storage.
 
     `schedule_date` (YYYY-MM-DD) pins the gallery entry to the schedule day the
     photo belongs to. This matters for overnight tail slots (00:00-01:59) that
@@ -1552,14 +1554,13 @@ def sync_to_gallery(path: str, filename: str, theme: str, style: Optional[str] =
     schedule day's plan/outfit/reference context. Falls back to the current
     service date when not provided (legacy callers).
     """
-    # 1. Copy image (skip if already in gallery dir)
-    os.makedirs(SECRETARY_GALLERY_DIR, exist_ok=True)
-    dst = os.path.join(SECRETARY_GALLERY_DIR, filename)
-    if os.path.abspath(path) != os.path.abspath(dst):
-        shutil.copy2(path, dst)
-
-    # 2. Build entry for schedule_data.json
-    today = schedule_date if re.match(r"^\d{4}-\d{2}-\d{2}$", str(schedule_date or "")) else service_today(_GALLERY_CONFIG).isoformat()
+    # Build the complete entry before copying. It is persisted with the local
+    # original so a restart can finish both NAS copy and gallery registration.
+    today = (
+        schedule_date
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", str(schedule_date or ""))
+        else service_today(_GALLERY_CONFIG).isoformat()
+    )
     style_name = (outfit_style or "").strip()
     base_style = style or ""  # cool/girly/sweet or empty
     source_uses_base_style = source in {"chat", "custom", "hermes_api"}
@@ -1654,7 +1655,27 @@ def sync_to_gallery(path: str, filename: str, theme: str, style: Optional[str] =
     if generation_mode or requested_generation_mode or ref_image or requested_ref_image or fallback_used:
         entry["fallback_used"] = bool(fallback_used)
 
-    # 3. Merge into schedule_data.json under one exclusive lock.
+    if os.path.abspath(WORKSPACE_MEDIA) != os.path.abspath(SECRETARY_GALLERY_DIR):
+        entry.update({
+            "storage_status": "pending_local_sync",
+            "storage_updated_at": service_now(_GALLERY_CONFIG).isoformat(),
+        })
+        spool_data_dir = os.path.dirname(os.path.abspath(SECRETARY_SCHEDULE_PATH))
+        spool_config = _GALLERY_CONFIG if spool_data_dir == str(_DATA_DIR) else {}
+        spool = ImageSpool(spool_data_dir, SECRETARY_GALLERY_DIR, spool_config)
+        try:
+            spool.enqueue(path, filename, entry)
+        except Exception as e:
+            print(f"[gallery_sync] Failed to persist local spool: {e}", file=sys.stderr)
+            raise RuntimeError(f"gallery_sync_failed: {e}") from e
+        synced = spool.sync_one(filename)
+        if synced:
+            print(f"🖼️ Synced to gallery: {filename}", file=sys.stderr)
+        else:
+            print(f"💾 Saved locally, waiting for NAS: {filename}", file=sys.stderr)
+        return
+
+    # Legacy same-directory mode: merge directly into schedule_data.json.
     store = ScheduleStore(os.path.dirname(SECRETARY_SCHEDULE_PATH))
 
     def _merge_gallery_entry(data):

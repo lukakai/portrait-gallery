@@ -239,6 +239,40 @@ class PhotoJobRetryTest(unittest.IsolatedAsyncioTestCase):
             defaulted = app._slot_key_for_schedule_time("00:20 熄灯前听会儿歌")
             self.assertEqual(("2026-07-14 00:20", "00:20", "熄灯前听会儿歌"), defaulted)
 
+    async def test_valid_seven_item_schedule_is_not_truncated(self):
+        schedule = (
+            "17:01 在草地整理野餐垫\n"
+            "17:12 准备水果和饮料\n"
+            "17:23 拍摄营地照片\n"
+            "17:34 和朋友玩飞盘\n"
+            "17:45 收拾野餐用品\n"
+            "17:56 沿湖边散步\n"
+            "18:07 在帐篷前休息"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir, patch.object(
+            main_module,
+            "datetime",
+            FixedDateTime,
+        ):
+            app = self.make_app(tmpdir)
+            app._get_photo_job_limit = lambda: 8
+
+            await app._schedule_dynamic_photos(schedule)
+
+            self.assertEqual(7, len(app.aps.jobs))
+            self.assertEqual(
+                {
+                    "photo_dynamic_20260714_17_1",
+                    "photo_dynamic_20260714_17_12",
+                    "photo_dynamic_20260714_17_23",
+                    "photo_dynamic_20260714_17_34",
+                    "photo_dynamic_20260714_17_45",
+                    "photo_dynamic_20260714_17_56",
+                    "photo_dynamic_20260714_18_7",
+                },
+                {job.id for job in app.aps.jobs},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -547,7 +547,7 @@ class VideoGenerationHelpersTest(unittest.TestCase):
         self.assertIn('id="modalVideo"', html)
         self.assertIn("generateVideoFromModal(event)", html)
         self.assertIn('id="videoPlayCardPlayer" controls playsinline', html)
-        skill_script = (
+        skill_script_path = (
             Path.home()
             / ".hermes"
             / "workspace"
@@ -555,10 +555,12 @@ class VideoGenerationHelpersTest(unittest.TestCase):
             / "grok-video-gen"
             / "scripts"
             / "generate.py"
-        ).read_text(encoding="utf-8")
-        self.assertIn("register_gallery_video(", skill_script)
-        self.assertIn('"/register"', skill_script)
-        self.assertIn("GALLERY_VIDEO_URL:", skill_script)
+        )
+        if skill_script_path.is_file():
+            skill_script = skill_script_path.read_text(encoding="utf-8")
+            self.assertIn("register_gallery_video(", skill_script)
+            self.assertIn('"/register"', skill_script)
+            self.assertIn("GALLERY_VIDEO_URL:", skill_script)
         self.assertIn('data-log-filter="hermes"', html)
         self.assertIn("item.category === 'hermes_api'", html)
         self.assertIn('id="skLlmGroupTitle"', html)

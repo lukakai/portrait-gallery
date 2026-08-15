@@ -173,7 +173,7 @@ class XiaohongshuClientTest(unittest.IsolatedAsyncioTestCase):
                 "keyword": "通勤",
                 "max_results": 30,
             },
-            timeout_seconds=70,
+            timeout_seconds=20,
         )
 
     async def test_search_creators_groups_notes_by_author(self):
@@ -898,9 +898,14 @@ class XiaohongshuApiTest(unittest.IsolatedAsyncioTestCase):
             schedule_path = root / "data" / "references" / "xiaohongshu" / schedule_filename
             indexed = server.xiaohongshu_reference_store.load()[schedule_filename]
             self.assertEqual("daily_schedule", indexed["scope"])
-            server.xiaohongshu_client.search.assert_awaited_once_with(
-                "清新通勤风通勤穿搭",
-                max_results=10,
+            self.assertEqual(2, server.xiaohongshu_client.search.await_count)
+            self.assertEqual(
+                ("清新通勤风通勤穿搭",),
+                server.xiaohongshu_client.search.await_args_list[0].args,
+            )
+            self.assertEqual(
+                {"max_results": 10},
+                server.xiaohongshu_client.search.await_args_list[0].kwargs,
             )
             server.xiaohongshu_client.detail.assert_awaited_once_with("note-1", "token-1")
             self.assertEqual(
@@ -1101,8 +1106,14 @@ class XiaohongshuApiTest(unittest.IsolatedAsyncioTestCase):
             server.xiaohongshu_client.profile.assert_awaited_once_with(
                 "creator-1", "profile-token"
             )
-            server.xiaohongshu_client.search.assert_awaited_once_with(
-                "法式温柔风穿搭", max_results=10
+            self.assertEqual(2, server.xiaohongshu_client.search.await_count)
+            self.assertEqual(
+                ("法式温柔风穿搭",),
+                server.xiaohongshu_client.search.await_args_list[0].args,
+            )
+            self.assertEqual(
+                {"max_results": 10},
+                server.xiaohongshu_client.search.await_args_list[0].kwargs,
             )
             server.xiaohongshu_client.detail.assert_awaited_once_with(
                 "favorite-note", "note-token"
@@ -1343,9 +1354,14 @@ class XiaohongshuApiTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(payload["enabled"])
             self.assertEqual("error", payload["status"])
             self.assertIn("超时", payload["last_error"])
-            server.xiaohongshu_client.search.assert_awaited_once_with(
-                "通勤穿搭",
-                max_results=10,
+            self.assertEqual(2, server.xiaohongshu_client.search.await_count)
+            self.assertEqual(
+                ("通勤穿搭",),
+                server.xiaohongshu_client.search.await_args_list[0].args,
+            )
+            self.assertEqual(
+                {"max_results": 10},
+                server.xiaohongshu_client.search.await_args_list[0].kwargs,
             )
             server.xiaohongshu_client.import_image.assert_not_called()
 
@@ -1599,6 +1615,208 @@ class XiaohongshuApiTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resolved_temporary_path, generated_args[2])
             self.assertEqual([resolved_temporary_path], generated_args[-1])
 
+    async def test_schedule_selection_retries_when_login_status_times_out(self):
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"GALLERY_PASSWORD": ""}):
+            server = self._make_server(Path(tmpdir))
+            server.xiaohongshu_schedule_store.update(
+                lambda state: {**state, "enabled": True}
+            )
+            server.xiaohongshu_client.status = AsyncMock(
+                side_effect=[
+                    asyncio.TimeoutError(),
+                    {
+                        "configured": True,
+                        "service_running": True,
+                        "is_logged_in": True,
+                    },
+                ]
+            )
+            server.xiaohongshu_client.search = AsyncMock(return_value=[])
+
+            result = await server.ensure_xiaohongshu_schedule_reference(
+                "2026-08-01",
+                {"xiaohongshu_search_query": "夏日魔法穿搭"},
+                timeout_seconds=60,
+            )
+
+            self.assertEqual({}, result)
+            self.assertEqual(2, server.xiaohongshu_client.status.await_count)
+            self.assertEqual(2, server.xiaohongshu_client.search.await_count)
+
+    def test_schedule_search_queries_add_human_photo_variants(self):
+        queries = GalleryServer._xiaohongshu_search_queries("夏季温柔风穿搭")
+
+        self.assertEqual("夏季温柔风穿搭", queries[0])
+        self.assertIn("温柔风 女生OOTD 实拍", queries)
+        self.assertIn("温柔风 博主真人穿搭", queries)
+
+    def test_schedule_candidate_filter_rejects_obvious_illustrations(self):
+        self.assertTrue(GalleryServer._xiaohongshu_title_is_rejected({
+            "title": "温柔风女生穿搭插画壁纸",
+        }))
+        self.assertFalse(GalleryServer._xiaohongshu_title_is_rejected({
+            "title": "温柔风通勤 OOTD",
+        }))
+
+    async def test_schedule_selection_uses_rotating_validated_xhs_cache(self):
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"GALLERY_PASSWORD": ""}):
+            server = self._make_server(Path(tmpdir))
+            old_path = Path(server.xiaohongshu_reference_dir) / "xhs_schedule_20260805_old.webp"
+            recent_path = Path(server.xiaohongshu_reference_dir) / "xhs_schedule_20260809_recent.webp"
+            Image.new("RGB", (64, 96), "white").save(old_path)
+            Image.new("RGB", (64, 96), "black").save(recent_path)
+
+            def record(filename: str, schedule_date: str, title: str) -> dict:
+                return {
+                    "filename": filename,
+                    "title": title,
+                    "source": "xiaohongshu",
+                    "scope": "daily_schedule",
+                    "schedule_date": schedule_date,
+                    "query": "温柔风穿搭",
+                    "feed_id": f"feed-{schedule_date}",
+                    "selection_source": "keyword_search",
+                    "visual_validation": {
+                        "is_real_photo": True,
+                        "is_collage": False,
+                        "single_outfit": True,
+                        "clothing_clear": True,
+                    },
+                }
+
+            old_record = record(old_path.name, "2026-08-05", "旧但未近期使用的真人穿搭")
+            recent_record = record(recent_path.name, "2026-08-09", "昨天的真人穿搭")
+            server.xiaohongshu_reference_store.update(lambda records: {
+                **records,
+                old_path.name: old_record,
+                recent_path.name: recent_record,
+            })
+            server.xiaohongshu_schedule_store.update(lambda state: {
+                **state,
+                "enabled": True,
+                "references": {
+                    "2026-08-05": old_record,
+                    "2026-08-09": recent_record,
+                },
+            })
+            server.xiaohongshu_client.status = AsyncMock(return_value={
+                "configured": True,
+                "service_running": True,
+                "is_logged_in": True,
+            })
+            server.xiaohongshu_client.search = AsyncMock(return_value=[])
+
+            result = await server.ensure_xiaohongshu_schedule_reference(
+                "2026-08-10",
+                {"xiaohongshu_search_query": "温柔风穿搭"},
+                timeout_seconds=60,
+            )
+
+            self.assertEqual("validated_cache", result.get("selection_source"))
+            self.assertEqual("2026-08-05", result.get("cache_source_date"))
+            self.assertEqual(str(old_path), result.get("path"))
+            self.assertEqual(2, server.xiaohongshu_client.search.await_count)
+
+    def test_theme_day_switch_persists(self):
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"GALLERY_PASSWORD": ""}):
+            server = self._make_server(Path(tmpdir))
+
+            self.assertFalse(server.theme_day_enabled())
+            server.set_theme_day_enabled(True)
+            self.assertTrue(server.theme_day_enabled())
+            self.assertTrue(server.theme_day_state()["enabled"])
+            server.set_theme_day_enabled(False)
+            self.assertFalse(server.theme_day_enabled())
+
+    async def test_manual_schedule_reference_is_used_without_search(self):
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"GALLERY_PASSWORD": ""}):
+            root = Path(tmpdir)
+            server = self._make_server(root)
+            xhs_path = Path(server.xiaohongshu_reference_dir) / "xhs_manual.webp"
+            Image.new("RGB", (64, 96), "white").save(xhs_path)
+            server.xiaohongshu_reference_store.update(lambda records: {
+                **records,
+                xhs_path.name: {
+                    "filename": xhs_path.name,
+                    "label": "小红书 · 手动穿搭",
+                    "title": "霍格沃兹穿搭",
+                    "author": "博主",
+                    "source": "xiaohongshu",
+                },
+            })
+
+            selected = server.set_xiaohongshu_schedule_manual_reference(
+                "2026-08-01",
+                f"/local-refs/xiaohongshu/{xhs_path.name}",
+                title="霍格沃兹穿搭",
+                author="博主",
+                query="霍格沃兹穿搭",
+            )
+
+            self.assertTrue(selected.get("path"))
+            self.assertEqual("manual", selected.get("selection_source"))
+            server.xiaohongshu_client.search = AsyncMock(return_value=[])
+            result = await server.ensure_xiaohongshu_schedule_reference(
+                "2026-08-01",
+                {
+                    "xiaohongshu_search_query": "霍格沃兹穿搭",
+                    "theme_day": "霍格沃兹体验日",
+                    "theme_description": "穿越到霍格沃兹体验当学生的一天",
+                },
+                force=True,
+                timeout_seconds=60,
+            )
+
+            self.assertEqual("manual", result.get("selection_source"))
+            self.assertEqual("霍格沃兹穿搭", result.get("title"))
+            server.xiaohongshu_client.search.assert_not_called()
+
+            self.assertTrue(server.clear_xiaohongshu_schedule_reference("2026-08-01"))
+            self.assertEqual({}, server._xiaohongshu_schedule_reference("2026-08-01"))
+
+    def test_manual_schedule_reference_can_be_replaced_and_reused(self):
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"GALLERY_PASSWORD": ""}):
+            root = Path(tmpdir)
+            server = self._make_server(root)
+
+            def add_import(filename: str, color: str, title: str) -> Path:
+                path = Path(server.xiaohongshu_reference_dir) / filename
+                Image.new("RGB", (64, 96), color).save(path)
+                server.xiaohongshu_reference_store.update(lambda records: {
+                    **records,
+                    filename: {
+                        "filename": filename,
+                        "title": title,
+                        "source": "xiaohongshu",
+                    },
+                })
+                return path
+
+            first_import = add_import("xhs_first.webp", "white", "第一套")
+            first = server.set_xiaohongshu_schedule_manual_reference(
+                "2026-08-01",
+                f"/local-refs/xiaohongshu/{first_import.name}",
+            )
+            first_path = Path(first["path"])
+            self.assertEqual("第一套", first["title"])
+            self.assertFalse(first_import.exists())
+
+            second_import = add_import("xhs_second.webp", "black", "第二套")
+            second = server.set_xiaohongshu_schedule_manual_reference(
+                "2026-08-01",
+                f"/local-refs/xiaohongshu/{second_import.name}",
+            )
+            self.assertEqual("第二套", second["title"])
+            self.assertNotEqual(first["filename"], second["filename"])
+            self.assertFalse(first_path.exists())
+            self.assertFalse(second_import.exists())
+
+            reused = server.set_xiaohongshu_schedule_manual_reference(
+                "2026-08-01",
+                second["url"],
+            )
+            self.assertEqual(second["filename"], reused["filename"])
+            self.assertTrue(Path(reused["path"]).exists())
 
 if __name__ == "__main__":
     unittest.main()

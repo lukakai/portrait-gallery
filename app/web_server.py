@@ -70,6 +70,7 @@ from image_versions import (
     normalize_image_versions,
     replace_image_from_version,
 )
+from image_spool import ImageSpool, atomic_write_bytes
 from outfit_plan_edit import (
     MAX_OUTFIT_PLAN_EDIT_LENGTH,
     normalize_outfit_plan_field,
@@ -120,9 +121,14 @@ from settings import (
     normalize_push_channel,
     normalize_runtime_config,
     default_image_dir,
+    ensure_image_storage_dir,
+    image_storage_status,
     normalize_image_dir,
+    required_image_mount,
     resolve_builtin_reference_dir,
     resolve_image_dir,
+    resolve_image_spool_dir,
+    resolve_image_versions_dir,
     resolve_project_root,
     resolve_reference_dir,
     resolve_script_dir,
@@ -243,9 +249,12 @@ SEND_CONTEXT_ERROR_MARKERS = (
     "requires a fresh wechat conversation context",
     "send the bot a wechat message first",
 )
-DEFAULT_PHOTO_JOB_LIMIT = 6
-MIN_PHOTO_JOB_LIMIT = 3
-MAX_PHOTO_JOB_LIMIT = 9
+# The schedule generator normally emits 6-8 entries. Keep the default aligned
+# with that range so a valid 7th/8th entry is not silently dropped from the
+# dynamic photo queue, while retaining a generous guard for malformed plans.
+DEFAULT_PHOTO_JOB_LIMIT = 8
+MIN_PHOTO_JOB_LIMIT = 1
+MAX_PHOTO_JOB_LIMIT = 24
 MAX_GROUP_CHAT_PARTICIPANTS = 12
 MAX_GROUP_CHAT_MESSAGE_CHARS = 6000
 MAX_GROUP_CHAT_METADATA_BYTES = 8192
@@ -305,6 +314,19 @@ VIDEO_METADATA_FIELDS = (
     "video_created_at",
     "video_updated_at",
     "video_history",
+)
+XIAOHONGSHU_SCHEDULE_REFERENCE_RETENTION_DAYS = 14
+XIAOHONGSHU_MAX_IMAGES_PER_NOTE = 8
+XIAOHONGSHU_MAX_VALIDATION_CANDIDATES = 8
+XIAOHONGSHU_REJECTED_TITLE_KEYWORDS = (
+    "插画", "动漫", "二次元", "头像", "壁纸", "手绘", "绘画", "线稿",
+    "ai绘图", "ai 绘图", "ai绘画", "ai 绘画", "素材包", "表情包",
+    "商品平铺", "服装平铺", "平铺图", "穿搭模板", "换装游戏",
+)
+XIAOHONGSHU_QUERY_STYLE_HINTS = (
+    "温柔", "清新", "优雅", "甜美", "酷飒", "休闲", "通勤", "上班",
+    "度假", "海边", "约会", "复古", "法式", "韩系", "学院", "街头",
+    "运动", "居家", "森系", "国风", "汉服", "魔法", "霍格沃兹",
 )
 CLEANUP_PRESET_DAYS = {
     "3d": 3,
@@ -392,6 +414,10 @@ class SocialHubRequestError(RuntimeError):
 class GalleryServer:
     """Portrait gallery Web server."""
 
+    # Some integrations construct a minimal instance without calling __init__.
+    # An empty override preserves the legacy data/image_versions fallback.
+    image_versions_dir = ""
+
     def __init__(
         self,
         config: dict,
@@ -431,6 +457,16 @@ class GalleryServer:
         self.default_image_dir = default_image_dir(data_dir)
         self.image_dir = self._resolve_image_dir()
         self.video_dir = os.path.join(self.data_dir, "videos")
+        self.image_versions_dir = resolve_image_versions_dir(
+            config,
+            data_dir,
+            self.image_dir,
+        )
+        self.image_spool_dir = resolve_image_spool_dir(config, data_dir)
+        self.image_spool = ImageSpool(data_dir, self.image_dir, config)
+        spool_storage_ready, spool_storage_error = self.image_spool.storage_status()
+        if not spool_storage_ready:
+            logger.warning("本地图片缓冲暂不可用: %s", spool_storage_error)
         self.app_reference_dir = resolve_builtin_reference_dir(config, config_path)
         self.reference_dir = resolve_reference_dir(config, data_dir, config_path)
         self.uploaded_reference_dir = os.path.join(self.reference_dir, "uploads")
@@ -474,8 +510,19 @@ class GalleryServer:
         self._theme_day_job: Optional[dict] = None
         self._restart_scheduled = False
         os.makedirs(self.default_image_dir, exist_ok=True)
-        os.makedirs(self.image_dir, exist_ok=True)
         os.makedirs(self.video_dir, exist_ok=True)
+        image_storage_ready, image_storage_error = ensure_image_storage_dir(
+            self.config,
+            self.image_dir,
+        )
+        if not image_storage_ready:
+            logger.warning("图片存储暂不可用: %s", image_storage_error)
+        version_storage_ready, version_storage_error = ensure_image_storage_dir(
+            self.config,
+            self.image_versions_dir,
+        )
+        if not version_storage_ready:
+            logger.warning("图片历史版本存储暂不可用: %s", version_storage_error)
         os.makedirs(self.reference_dir, exist_ok=True)
         os.makedirs(self.uploaded_reference_dir, exist_ok=True)
         os.makedirs(self.wardrobe_reference_dir, exist_ok=True)
@@ -508,7 +555,10 @@ class GalleryServer:
         self.on_validate_xiaohongshu_outfit = None
         self.on_image_dir_changed = None
 
-        self.app = web.Application(middlewares=[self.gallery_auth_middleware])
+        self.app = web.Application(middlewares=[
+            self.gallery_auth_middleware,
+            self.image_storage_middleware,
+        ])
         self._setup_routes()
         self.app.on_cleanup.append(self._cleanup_group_chat_background_tasks)
         self.app.on_cleanup.append(self._cleanup_video_generation_tasks)
@@ -758,6 +808,51 @@ class GalleryServer:
                 )
         return await handler(request)
 
+    @staticmethod
+    def _request_writes_gallery_image(request: web.Request) -> bool:
+        if str(request.method or "").upper() != "POST":
+            return False
+        path = request.path
+        if path in {
+            "/api/generate",
+            "/api/generate-now",
+            "/api/generate-custom",
+            "/api/generate-character-reference",
+            "/api/generate-character",
+            "/api/generate-group",
+            "/api/hermes/text-to-image",
+            "/api/hermes/image-to-image",
+        }:
+            return True
+        return path.endswith((
+            "/generate-reference",
+            "/reroll",
+            "/edit",
+            "/wardrobe-image",
+        ))
+
+    def _image_storage_unavailable_response(self):
+        spool = getattr(self, "image_spool", None)
+        if spool is None:
+            return None
+        ready, error = spool.storage_status()
+        if ready:
+            return None
+        logger.error("已阻止生图：本地图片暂存不可用，未调用上游 API: %s", error)
+        return web.json_response({
+            "error": "image_spool_unavailable",
+            "message": "本机图片暂存空间当前不可用，请检查本机磁盘空间后重试。",
+        }, status=503)
+
+    @web.middleware
+    async def image_storage_middleware(self, request: web.Request, handler):
+        """Reject image writes before any paid upstream generation call."""
+        if self._request_writes_gallery_image(request):
+            response = self._image_storage_unavailable_response()
+            if response is not None:
+                return response
+        return await handler(request)
+
     def _setup_routes(self):
         """设置路由"""
         # 静态文件
@@ -961,10 +1056,30 @@ class GalleryServer:
         return web.FileResponse(html_path)
 
     async def handle_health(self, request: web.Request):
-        payload = {"status": "ok"}
         if self.social_hub_only:
-            payload["service"] = "social-hub"
-        return web.json_response(payload)
+            return web.json_response({"status": "ok", "service": "social-hub"})
+        storage_ready, storage_error = image_storage_status(self.config, self.image_dir)
+        versions_ready, versions_error = image_storage_status(
+            self.config,
+            self.image_versions_dir,
+        )
+        spool_summary = self.image_spool.summary()
+        return web.json_response({
+            "status": "ok",
+            "image_storage": {
+                "status": "ok" if storage_ready else "unavailable",
+                "mounted": storage_ready,
+                "required_mount": required_image_mount(self.config),
+                "message": storage_error,
+            },
+            "image_versions_storage": {
+                "status": "ok" if versions_ready else "unavailable",
+                "mounted": versions_ready,
+                "path": self.image_versions_dir,
+                "message": versions_error,
+            },
+            "image_spool": spool_summary,
+        })
 
     async def _read_json_body(self, request: web.Request) -> dict:
         try:
@@ -3076,6 +3191,7 @@ class GalleryServer:
                         archived_version = archive_image_version(
                             self.data_dir,
                             previous_path,
+                            version_dir=self.image_versions_dir,
                             original_image_filename=previous_filename,
                             archived_at=datetime.now().isoformat(timespec="seconds"),
                             target="wardrobe_reroll",
@@ -3120,13 +3236,21 @@ class GalleryServer:
                     except OSError:
                         pass
                     if archived_version:
-                        delete_image_versions(self.data_dir, [archived_version])
+                        delete_image_versions(
+                            self.data_dir,
+                            [archived_version],
+                            version_dir=self.image_versions_dir,
+                        )
                     raise
                 except Exception as e:
                     self._set_favorite_outfit_wardrobe_status(outfit_id, "failed", "衣架图保存失败", str(e))
                     logger.error("Save favorite outfit wardrobe image error: %s", e)
                     if archived_version:
-                        delete_image_versions(self.data_dir, [archived_version])
+                        delete_image_versions(
+                            self.data_dir,
+                            [archived_version],
+                            version_dir=self.image_versions_dir,
+                        )
                     raise
 
                 # Keep previous file only when archive failed; otherwise archive is source of truth.
@@ -3266,7 +3390,11 @@ class GalleryServer:
         records = normalize_image_versions(item.get("wardrobe_image_versions"))
         available = []
         for position, record in enumerate(records, start=1):
-            path = image_version_path(self.data_dir, record)
+            path = image_version_path(
+                self.data_dir,
+                record,
+                version_dir=self.image_versions_dir,
+            )
             if path and path.is_file():
                 available.append(self._public_wardrobe_version(outfit_id, record, position))
         available.reverse()
@@ -3287,6 +3415,7 @@ class GalleryServer:
             self.data_dir,
             item.get("wardrobe_image_versions"),
             request.match_info.get("version_id", ""),
+            version_dir=self.image_versions_dir,
         )
         if not resolved:
             raise web.HTTPNotFound()
@@ -3319,7 +3448,12 @@ class GalleryServer:
             if not item:
                 return web.json_response({"error": "favorite_outfit_not_found"}, status=404)
             records = normalize_image_versions(item.get("wardrobe_image_versions"))
-            resolved = find_image_version(self.data_dir, records, version_id)
+            resolved = find_image_version(
+                self.data_dir,
+                records,
+                version_id,
+                version_dir=self.image_versions_dir,
+            )
             if not resolved:
                 return web.json_response(
                     {
@@ -3347,6 +3481,7 @@ class GalleryServer:
                     archived_current = archive_image_version(
                         self.data_dir,
                         current_path,
+                        version_dir=self.image_versions_dir,
                         original_image_filename=current_filename,
                         archived_at=switched_at,
                         target="version_switch",
@@ -3382,7 +3517,11 @@ class GalleryServer:
                 )
             except Exception as e:
                 if archived_current:
-                    delete_image_versions(self.data_dir, [archived_current])
+                    delete_image_versions(
+                        self.data_dir,
+                        [archived_current],
+                        version_dir=self.image_versions_dir,
+                    )
                 logger.error("Restore wardrobe version failed: %s", e)
                 return web.json_response(
                     {
@@ -3440,7 +3579,11 @@ class GalleryServer:
                 logger.error("Save wardrobe version switch failed: %s", e)
                 # Roll back the already-switched file so disk matches the unchanged JSON.
                 if archived_current:
-                    previous_path = image_version_path(self.data_dir, archived_current)
+                    previous_path = image_version_path(
+                        self.data_dir,
+                        archived_current,
+                        version_dir=self.image_versions_dir,
+                    )
                     try:
                         if not previous_path or not previous_path.is_file():
                             raise FileNotFoundError("archived_current_missing")
@@ -3456,7 +3599,11 @@ class GalleryServer:
                             rollback_error,
                         )
                     else:
-                        delete_image_versions(self.data_dir, [archived_current])
+                        delete_image_versions(
+                            self.data_dir,
+                            [archived_current],
+                            version_dir=self.image_versions_dir,
+                        )
                 else:
                     # No current file existed before the switch; drop the new one.
                     try:
@@ -3468,7 +3615,11 @@ class GalleryServer:
                 return web.json_response({"error": "save_failed", "message": str(e)}, status=500)
 
             # Remove restored archive file after successful activation.
-            delete_image_versions(self.data_dir, [selected_record])
+            delete_image_versions(
+                self.data_dir,
+                [selected_record],
+                version_dir=self.image_versions_dir,
+            )
 
             fresh = self._favorite_outfit_by_id(outfit_id) or {}
             response_image = self._favorite_outfit_wardrobe_response_item(fresh)
@@ -3642,13 +3793,16 @@ class GalleryServer:
         if not self._image_dir_is_allowed(image_dir):
             raise ValueError("image_dir_not_allowed")
         self.image_dir = str(Path(image_dir).expanduser().resolve())
-        os.makedirs(self.image_dir, exist_ok=True)
+        ready, error = ensure_image_storage_dir(self.config, self.image_dir)
+        if not ready:
+            logger.warning("图片存储暂不可用: %s", error)
+        self.image_spool = ImageSpool(self.data_dir, self.image_dir, self.config)
         if self.on_image_dir_changed:
             self.on_image_dir_changed(self.image_dir)
 
     def _image_search_dirs(self) -> list[str]:
         result = []
-        for path in (self.image_dir, self.default_image_dir):
+        for path in (self.image_dir, self.image_spool_dir, self.default_image_dir):
             clean = os.path.abspath(os.path.expanduser(path or ""))
             if clean and clean not in result:
                 result.append(clean)
@@ -3897,6 +4051,10 @@ class GalleryServer:
     def _delete_gallery_image(self, filename: str) -> dict:
         """Remove one image from storage, gallery data, and image metadata."""
         img_id = self._normalize_gallery_image_filename(filename)
+        try:
+            self.image_spool.discard(img_id)
+        except Exception as exc:
+            logger.warning("Delete image spool record failed: %s (%s)", img_id, exc)
         deleted_file_count, errors = self._delete_image_files(img_id)
         previous_metadata = ImageMetadataStore(self.data_dir).load().get(img_id, {})
         previous_video = (
@@ -3965,6 +4123,7 @@ class GalleryServer:
         deleted_version_count, version_errors = delete_image_versions(
             self.data_dir,
             version_records,
+            version_dir=self.image_versions_dir,
         )
         errors.extend(version_errors)
 
@@ -4074,7 +4233,11 @@ class GalleryServer:
 
         available = []
         for position, record in enumerate(records, start=1):
-            path = image_version_path(self.data_dir, record)
+            path = image_version_path(
+                self.data_dir,
+                record,
+                version_dir=self.image_versions_dir,
+            )
             if path and path.is_file():
                 available.append(self._public_image_version(img_id, record, position))
         available.reverse()
@@ -4102,6 +4265,7 @@ class GalleryServer:
             self.data_dir,
             records,
             request.match_info.get("version_id", ""),
+            version_dir=self.image_versions_dir,
         )
         if not resolved:
             raise web.HTTPNotFound()
@@ -4141,7 +4305,12 @@ class GalleryServer:
                 entry, records = self._image_version_records_for_image(img_id)
                 if not entry:
                     return web.json_response({"error": "not_found"}, status=404)
-                resolved = find_image_version(self.data_dir, records, version_id)
+                resolved = find_image_version(
+                    self.data_dir,
+                    records,
+                    version_id,
+                    version_dir=self.image_versions_dir,
+                )
                 if not resolved:
                     return web.json_response(
                         {
@@ -4187,6 +4356,7 @@ class GalleryServer:
                         lambda: archive_image_version(
                             self.data_dir,
                             str(current_path),
+                            version_dir=self.image_versions_dir,
                             original_image_filename=img_id,
                             archived_at=str(descriptor.get("archived_at") or switched_at),
                             target=str(descriptor.get("target") or "version_switch"),
@@ -4271,7 +4441,11 @@ class GalleryServer:
                         raise RuntimeError("version_source_changed")
                 except Exception as exc:
                     if replaced:
-                        archived_path = image_version_path(self.data_dir, archived_current)
+                        archived_path = image_version_path(
+                            self.data_dir,
+                            archived_current,
+                            version_dir=self.image_versions_dir,
+                        )
                         if archived_path and archived_path.is_file():
                             try:
                                 await loop.run_in_executor(
@@ -4290,7 +4464,11 @@ class GalleryServer:
                                 )
                     await loop.run_in_executor(
                         None,
-                        lambda: delete_image_versions(self.data_dir, [archived_current]),
+                        lambda: delete_image_versions(
+                            self.data_dir,
+                            [archived_current],
+                            version_dir=self.image_versions_dir,
+                        ),
                     )
                     status = 409 if str(exc) == "version_source_changed" else 500
                     logger.error(
@@ -4312,7 +4490,11 @@ class GalleryServer:
 
                 _, delete_errors = await loop.run_in_executor(
                     None,
-                    lambda: delete_image_versions(self.data_dir, [selected_record]),
+                    lambda: delete_image_versions(
+                        self.data_dir,
+                        [selected_record],
+                        version_dir=self.image_versions_dir,
+                    ),
                 )
                 if delete_errors:
                     logger.warning(
@@ -4808,7 +4990,10 @@ class GalleryServer:
         return os.path.join(resolve_script_dir(self.config, self.config_path), "generate.py")
 
     def _child_env(self, extra: Optional[dict[str, str]] = None) -> dict[str, str]:
-        merged = {"ZHUZHU_MEDIA_DIR": self.image_dir}
+        merged = {
+            "ZHUZHU_MEDIA_DIR": self.image_spool_dir,
+            "ZHUZHU_GALLERY_DIR": self.image_dir,
+        }
         if extra:
             merged.update(extra)
         return build_child_env(self.config, self.config_path, self.data_dir, merged)
@@ -5087,6 +5272,7 @@ class GalleryServer:
 
     async def handle_photo_jobs(self, request: web.Request):
         """Return actual pending APScheduler image-generation jobs."""
+        spool_summary = self.image_spool.summary()
         if not self.on_list_photo_jobs:
             completed_today = self._today_completed_photo_count()
             max_daily = self.get_photo_job_limit()
@@ -5102,6 +5288,7 @@ class GalleryServer:
                 "failed_today": 0,
                 "planned_today": completed_today,
                 "remaining_today": max(0, max_daily - completed_today),
+                "local_sync": spool_summary,
             })
         try:
             jobs = self.on_list_photo_jobs()
@@ -5126,6 +5313,7 @@ class GalleryServer:
                 "failed_today": failed_today,
                 "planned_today": planned_today,
                 "remaining_today": max(0, max_daily - planned_today),
+                "local_sync": spool_summary,
             })
         except Exception as e:
             logger.error(f"Load photo jobs error: {e}")
@@ -5161,7 +5349,7 @@ class GalleryServer:
             return web.json_response({"error": str(e)}, status=500)
 
     async def handle_update_photo_plan(self, request: web.Request):
-        """Update one activity in today's dynamic photo plan."""
+        """Update one activity in today's or tomorrow's dynamic photo plan."""
         if not self.on_update_photo_plan:
             return web.json_response({"error": "update_unavailable"}, status=503)
         try:
@@ -5184,8 +5372,23 @@ class GalleryServer:
             return web.json_response({"error": "activity_too_long"}, status=400)
 
         schedule_time = f"{hour:02d}:{minute:02d}"
+        raw_date = str(body.get("date") or body.get("schedule_date") or "").strip()
+        schedule_date = ""
+        if raw_date:
+            try:
+                requested_date = date.fromisoformat(raw_date)
+            except ValueError:
+                return web.json_response({"error": "invalid_date"}, status=400)
+            service_today = self._today()
+            if requested_date not in {service_today, service_today + timedelta(days=1)}:
+                return web.json_response({"error": "invalid_date"}, status=400)
+            schedule_date = requested_date.isoformat()
         try:
-            result = self.on_update_photo_plan(schedule_time, activity)
+            if schedule_date:
+                result = self.on_update_photo_plan(schedule_time, activity, schedule_date)
+            else:
+                # Keep compatibility with callbacks supplied by older integrations.
+                result = self.on_update_photo_plan(schedule_time, activity)
             status = result.get("status") if isinstance(result, dict) else ""
             if status == "not_found":
                 return web.json_response(result, status=404)
@@ -6405,7 +6608,11 @@ class GalleryServer:
         for record in image_versions:
             if str(record.get("original_image_filename") or "").strip() != selected_filename:
                 continue
-            path = image_version_path(self.data_dir, record)
+            path = image_version_path(
+                self.data_dir,
+                record,
+                version_dir=self.image_versions_dir,
+            )
             if path and path.is_file():
                 archived = record
                 break
@@ -8343,14 +8550,29 @@ class GalleryServer:
     @staticmethod
     def _xiaohongshu_schedule_candidate_score(item: dict, query: str) -> tuple:
         title = str((item or {}).get("title") or "").lower()
-        keywords = [
+        query_text = str(query or "").lower()
+        keywords = {
             token.lower()
-            for token in re.split(r"[\s,，。；;|/]+", str(query or ""))
+            for token in re.split(r"[\s,，。；;|/]+", query_text)
             if len(token.strip()) >= 2
-        ]
+        }
+        keywords.update(
+            hint.lower()
+            for hint in XIAOHONGSHU_QUERY_STYLE_HINTS
+            if hint.lower() in query_text
+        )
+        compact_query = re.sub(
+            r"(?:春季|夏季|秋季|冬季|春日|夏日|秋日|冬日|工作日|周末|女生|真人|实拍|博主|ootd|穿搭)",
+            "",
+            query_text,
+            flags=re.IGNORECASE,
+        ).strip()
+        if len(compact_query) >= 2:
+            keywords.add(compact_query)
         relevance = sum(3 for token in keywords if token in title)
         relevance += sum(2 for token in ("穿搭", "ootd", "通勤", "约会", "全身") if token in title)
         relevance -= sum(4 for token in ("美甲", "妆容", "探店", "食谱", "家居") if token in title)
+        relevance -= sum(8 for token in XIAOHONGSHU_REJECTED_TITLE_KEYWORDS if token in title)
         width = int((item or {}).get("width") or 0)
         height = int((item or {}).get("height") or 0)
         portrait = 2 if height > width > 0 else 0
@@ -8361,6 +8583,36 @@ class GalleryServer:
         except ValueError:
             pass
         return relevance, portrait, liked_score
+
+    @staticmethod
+    def _xiaohongshu_title_is_rejected(item: dict) -> bool:
+        title = re.sub(r"\s+", "", str((item or {}).get("title") or "")).lower()
+        return any(keyword.replace(" ", "") in title for keyword in XIAOHONGSHU_REJECTED_TITLE_KEYWORDS)
+
+    @staticmethod
+    def _xiaohongshu_search_queries(query: str) -> list[str]:
+        """Expand one style query into a few human-photo-oriented searches."""
+        normalized = re.sub(r"\s+", " ", str(query or "")).strip()
+        if not normalized:
+            return []
+        style = re.sub(
+            r"(?:春季|夏季|秋季|冬季|春日|夏日|秋日|冬日|工作日|周末|女生|真人|实拍|博主|ootd|穿搭)",
+            "",
+            normalized,
+            flags=re.IGNORECASE,
+        ).strip(" -:：")
+        style = style or normalized.removesuffix("穿搭").strip() or "日常"
+        candidates = (
+            normalized,
+            f"{style} 女生OOTD 实拍",
+            f"{style} 博主真人穿搭",
+        )
+        queries = []
+        for candidate in candidates:
+            candidate = re.sub(r"\s+", " ", candidate).strip()[:40]
+            if candidate and candidate not in queries:
+                queries.append(candidate)
+        return queries
 
     @staticmethod
     def _xiaohongshu_detail_image_score(item: dict) -> tuple:
@@ -8648,9 +8900,102 @@ class GalleryServer:
                 pass
         return True
 
+    def set_xiaohongshu_schedule_manual_reference(
+        self,
+        schedule_date: str,
+        reference_url: str,
+        *,
+        title: str = "",
+        author: str = "",
+        query: str = "",
+    ) -> dict:
+        """Backward-compatible public API for pinning an imported XHS image."""
+        try:
+            date.fromisoformat(schedule_date)
+        except ValueError:
+            self._save_xiaohongshu_schedule_error("日程日期无效，无法手动指定穿搭")
+            return {}
+
+        selected = self._xiaohongshu_reference_for_value(reference_url)
+        source_filename = str(selected.get("filename") or "").strip()
+        source_record = self.xiaohongshu_reference_store.load().get(source_filename)
+        if not selected or not isinstance(source_record, dict):
+            self._save_xiaohongshu_schedule_error("没有找到已导入的小红书穿搭图，请重新指定")
+            return {}
+        if source_record.get("source") != "xiaohongshu":
+            self._save_xiaohongshu_schedule_error("只能指定小红书来源的穿搭图")
+            return {}
+        if (
+            source_record.get("scope") == "daily_schedule"
+            and source_record.get("schedule_date") == schedule_date
+            and source_record.get("selection_source") == "manual"
+        ):
+            return self._xiaohongshu_schedule_reference(schedule_date)
+
+        try:
+            result = self._bind_manual_xiaohongshu_schedule_reference(
+                schedule_date,
+                reference_url,
+                title=title,
+                author=author,
+            )
+        except XiaohongshuError as exc:
+            self._save_xiaohongshu_schedule_error(exc.message)
+            return {}
+
+        clean_query = str(query or source_record.get("query") or "手动指定穿搭").strip()[:80]
+        filename = str(result.get("filename") or "").strip()
+        if filename:
+            def _set_query(records: dict) -> dict:
+                record = records.get(filename)
+                if isinstance(record, dict):
+                    record = dict(record)
+                    record.update({
+                        "query": clean_query,
+                        "selection_mode": "manual",
+                        "selection_reason": f"manual:{schedule_date}",
+                    })
+                    records[filename] = record
+                return records
+
+            self.xiaohongshu_reference_store.update(_set_query)
+
+            def _set_schedule_query(state: dict) -> dict:
+                references = state.get("references")
+                record = references.get(schedule_date) if isinstance(references, dict) else None
+                if isinstance(record, dict):
+                    record = dict(record)
+                    record.update({
+                        "query": clean_query,
+                        "selection_mode": "manual",
+                        "selection_reason": f"manual:{schedule_date}",
+                    })
+                    references = dict(references)
+                    references[schedule_date] = record
+                    state["references"] = references
+                return state
+
+            self.xiaohongshu_schedule_store.update(_set_schedule_query)
+
+        if source_filename and source_filename != filename and source_record.get("scope") != "daily_schedule":
+            try:
+                self._delete_xiaohongshu_reference_file(source_filename)
+            except FileNotFoundError:
+                pass
+        return self._xiaohongshu_schedule_reference(schedule_date)
+
+    def clear_xiaohongshu_schedule_reference(self, schedule_date: str) -> bool:
+        """Backward-compatible public API for clearing a manual schedule image."""
+        try:
+            date.fromisoformat(schedule_date)
+        except ValueError:
+            return False
+        return self._clear_manual_xiaohongshu_schedule_reference(schedule_date)
+
     def xiaohongshu_schedule_state(self, schedule_date: str = "") -> dict:
         schedule_date = schedule_date or self._today().isoformat()
         state = self.xiaohongshu_schedule_store.load()
+        favorite_creator_count = len(self._xiaohongshu_creator_items())
         reference = self._xiaohongshu_schedule_reference(schedule_date)
         public_reference = {
             key: reference.get(key)
@@ -8682,8 +9027,8 @@ class GalleryServer:
         )
         return {
             "enabled": enabled,
-            "prefer_creators": state.get("prefer_creators") is True,
-            "favorite_creator_count": len(self._xiaohongshu_creator_items()),
+            "prefer_creators": favorite_creator_count > 0 and state.get("prefer_creators") is not False,
+            "favorite_creator_count": favorite_creator_count,
             "schedule_date": schedule_date,
             "status": status,
             "today_reference": public_reference,
@@ -8700,9 +9045,142 @@ class GalleryServer:
             return state
         self.xiaohongshu_schedule_store.update(_update)
 
+    def _xiaohongshu_rejected_feed_ids(self, schedule_date: str) -> set[str]:
+        state = self.xiaohongshu_schedule_store.load()
+        rejected = state.get("rejected_feeds") if isinstance(state.get("rejected_feeds"), dict) else {}
+        values = rejected.get(schedule_date) if isinstance(rejected.get(schedule_date), list) else []
+        return {str(value).strip() for value in values if str(value).strip()}
+
+    def _xiaohongshu_recent_used_feed_ids(self, schedule_date: str) -> set[str]:
+        try:
+            target_date = date.fromisoformat(schedule_date)
+        except ValueError:
+            return set()
+        cutoff = target_date - timedelta(days=XIAOHONGSHU_SCHEDULE_REFERENCE_RETENTION_DAYS)
+        state = self.xiaohongshu_schedule_store.load()
+        references = state.get("references") if isinstance(state.get("references"), dict) else {}
+        used = set()
+        for source_date_text, record in references.items():
+            if not isinstance(record, dict):
+                continue
+            try:
+                source_date = date.fromisoformat(str(source_date_text))
+            except ValueError:
+                continue
+            feed_id = str(record.get("feed_id") or "").strip()
+            if cutoff <= source_date < target_date and feed_id:
+                used.add(feed_id)
+        return used
+
+    def _remember_xiaohongshu_rejected_feeds(
+        self,
+        schedule_date: str,
+        feed_ids: set[str],
+    ) -> None:
+        normalized = {str(feed_id).strip() for feed_id in feed_ids if str(feed_id).strip()}
+        if not normalized:
+            return
+
+        def _update(state: dict) -> dict:
+            rejected = state.get("rejected_feeds") if isinstance(state.get("rejected_feeds"), dict) else {}
+            previous = rejected.get(schedule_date) if isinstance(rejected.get(schedule_date), list) else []
+            rejected[schedule_date] = list(dict.fromkeys([
+                *(str(value).strip() for value in previous if str(value).strip()),
+                *sorted(normalized),
+            ]))[-60:]
+            state["rejected_feeds"] = rejected
+            return state
+
+        self.xiaohongshu_schedule_store.update(_update)
+
+    def _clear_xiaohongshu_rejected_feeds(self, schedule_date: str) -> None:
+        def _update(state: dict) -> dict:
+            rejected = state.get("rejected_feeds") if isinstance(state.get("rejected_feeds"), dict) else {}
+            rejected.pop(schedule_date, None)
+            state["rejected_feeds"] = rejected
+            return state
+
+        self.xiaohongshu_schedule_store.update(_update)
+
+    def _recent_validated_xiaohongshu_reference(
+        self,
+        schedule_date: str,
+        query: str,
+    ) -> dict:
+        """Return a rotating, previously validated XHS outfit as same-source fallback."""
+        try:
+            target_date = date.fromisoformat(schedule_date)
+        except ValueError:
+            return {}
+        state = self.xiaohongshu_schedule_store.load()
+        references = state.get("references") if isinstance(state.get("references"), dict) else {}
+        indexed = self.xiaohongshu_reference_store.load()
+        recent_cutoff = target_date - timedelta(days=3)
+        retention_cutoff = target_date - timedelta(days=XIAOHONGSHU_SCHEDULE_REFERENCE_RETENTION_DAYS)
+        candidates = []
+        for source_date_text, raw_record in references.items():
+            if not isinstance(raw_record, dict) or str(source_date_text) == schedule_date:
+                continue
+            try:
+                source_date = date.fromisoformat(str(source_date_text))
+            except ValueError:
+                continue
+            if not retention_cutoff <= source_date < target_date:
+                continue
+            filename = str(raw_record.get("filename") or "").strip()
+            path = self._safe_reference_path(self.xiaohongshu_reference_dir, filename)
+            stored = indexed.get(filename) if isinstance(indexed.get(filename), dict) else {}
+            if not path or stored.get("scope") != "daily_schedule":
+                continue
+            validation = raw_record.get("visual_validation") if isinstance(raw_record.get("visual_validation"), dict) else {}
+            selection_source = str(raw_record.get("selection_source") or "")
+            validated = (
+                selection_source == "manual"
+                or (
+                    validation.get("is_real_photo") is True
+                    and validation.get("is_collage") is False
+                    and validation.get("single_outfit") is True
+                    and validation.get("clothing_clear") is True
+                )
+            )
+            if not validated:
+                continue
+            score = self._xiaohongshu_schedule_candidate_score(
+                {
+                    "title": " ".join((
+                        str(raw_record.get("title") or ""),
+                        str(raw_record.get("query") or ""),
+                    )),
+                    "width": raw_record.get("width"),
+                    "height": raw_record.get("height"),
+                },
+                query,
+            )
+            candidates.append((source_date >= recent_cutoff, score, source_date, raw_record, path))
+        if not candidates:
+            return {}
+        # Prefer an outfit not used in the last three days, then relevance, then
+        # the least recently used record so the same cached look does not repeat.
+        candidates.sort(key=lambda item: (item[0], tuple(-value for value in item[1]), item[2]))
+        _recent, _score, source_date, record, path = candidates[0]
+        result = dict(record)
+        result.update({
+            "path": path,
+            "url": f"/local-refs/xiaohongshu/{quote(str(record.get('filename') or ''))}",
+            "source": "xiaohongshu",
+            "scope": "daily_schedule",
+            "selection_source": "validated_cache",
+            "selection_mode": "xiaohongshu_schedule",
+            "selection_reason": f"xiaohongshu_validated_cache:{source_date.isoformat()}",
+            "cache_source_date": source_date.isoformat(),
+        })
+        return result
+
     def _cleanup_old_xiaohongshu_schedule_references(self, schedule_date: str) -> None:
         try:
-            cutoff = date.fromisoformat(schedule_date) - timedelta(days=1)
+            cutoff = date.fromisoformat(schedule_date) - timedelta(
+                days=XIAOHONGSHU_SCHEDULE_REFERENCE_RETENTION_DAYS
+            )
         except ValueError:
             return
         state = self.xiaohongshu_schedule_store.load()
@@ -8722,6 +9200,10 @@ class GalleryServer:
         def _remove_state(current: dict) -> dict:
             current_refs = current.get("references") if isinstance(current.get("references"), dict) else {}
             current["references"] = {key: value for key, value in current_refs.items() if key not in stale_dates}
+            rejected = current.get("rejected_feeds") if isinstance(current.get("rejected_feeds"), dict) else {}
+            current["rejected_feeds"] = {
+                key: value for key, value in rejected.items() if key not in stale_dates
+            }
             return current
 
         self.xiaohongshu_schedule_store.update(_remove_state)
@@ -8741,8 +9223,17 @@ class GalleryServer:
         force: bool = False,
         timeout_seconds: Optional[float] = None,
     ) -> dict:
-        """Return today's XHS outfit reference, falling back silently on every failure."""
-        if not self.xiaohongshu_schedule_enabled():
+        """Return today's XHS outfit, reusing a validated XHS look if live search fails."""
+        daily = daily if isinstance(daily, dict) else {}
+        manual_reference_url = str(
+            daily.get("manual_reference_url")
+            or daily.get("manual_reference")
+            or ""
+        ).strip()
+        if str(daily.get("clear_manual_reference") or "").strip().lower() in {
+            "1", "true", "yes", "on",
+        }:
+            self.clear_xiaohongshu_schedule_reference(schedule_date)
             return {}
         try:
             date.fromisoformat(schedule_date)
@@ -8752,6 +9243,28 @@ class GalleryServer:
 
         async with self._xiaohongshu_schedule_lock:
             existing = self._xiaohongshu_schedule_reference(schedule_date)
+            if manual_reference_url:
+                return self.set_xiaohongshu_schedule_manual_reference(
+                    schedule_date,
+                    manual_reference_url,
+                    title=str(daily.get("title") or ""),
+                    author=str(daily.get("author") or ""),
+                    query=str(daily.get("xiaohongshu_search_query") or ""),
+                )
+            if not self.xiaohongshu_schedule_enabled():
+                return {}
+            if (
+                existing
+                and existing.get("selection_source") == "manual"
+                and (daily.get("theme_day") or daily.get("theme_description"))
+            ):
+                def _clear_manual_error(state: dict) -> dict:
+                    state["last_error"] = ""
+                    state["last_error_at"] = ""
+                    return state
+
+                self.xiaohongshu_schedule_store.update(_clear_manual_error)
+                return existing
             if existing and not force:
                 def _clear_reuse_error(state: dict) -> dict:
                     state["last_error"] = ""
@@ -8761,7 +9274,7 @@ class GalleryServer:
                 return existing
             query = self._xiaohongshu_schedule_query(daily)
             if not query:
-                self._save_xiaohongshu_schedule_error("日程没有可用的穿搭关键词，已回退原参考图")
+                self._save_xiaohongshu_schedule_error("日程没有可用的小红书穿搭关键词")
                 return {}
             query_saved_at = self._now().isoformat(timespec="seconds")
             self.xiaohongshu_schedule_store.update(lambda state: {
@@ -8781,6 +9294,15 @@ class GalleryServer:
                         MAX_XIAOHONGSHU_SCHEDULE_SELECTION_TIMEOUT_SECONDS,
                     )
             selection_deadline = time.monotonic() + selection_timeout_seconds
+            extended_selection = (
+                selection_timeout_seconds
+                > DEFAULT_XIAOHONGSHU_SCHEDULE_SELECTION_TIMEOUT_SECONDS
+            )
+            creator_profile_cap = 120 if extended_selection else 80
+            search_cap = 240 if extended_selection else 150
+            detail_cap = 45 if extended_selection else 30
+            download_cap = 30 if extended_selection else 20
+            vision_cap = 300 if extended_selection else 60
             cleanup_paths: list[str] = []
             new_schedule_filename = ""
             schedule_state_saved = False
@@ -8791,24 +9313,43 @@ class GalleryServer:
 
             stage = "login_status"
             try:
-                timeout = _remaining_timeout(20)
-                if timeout <= 0:
+                login_cap = 60 if extended_selection else 25
+                login_status: dict = {}
+                for login_attempt in range(1, 4):
+                    timeout = _remaining_timeout(login_cap)
+                    if timeout <= 0:
+                        raise asyncio.TimeoutError
+                    try:
+                        login_status = await asyncio.wait_for(
+                            self.xiaohongshu_client.status(start_service=True),
+                            timeout=timeout,
+                        )
+                        break
+                    except asyncio.TimeoutError:
+                        backoff = min(1.0, max(0.0, _remaining_timeout(1.0)))
+                        logger.warning(
+                            "小红书登录状态检查第 %s 次超时，稍后重试: remaining=%.1fs",
+                            login_attempt,
+                            selection_deadline - time.monotonic(),
+                        )
+                        if backoff > 0:
+                            await asyncio.sleep(backoff)
+                else:
                     raise asyncio.TimeoutError
-                status = await asyncio.wait_for(
-                    self.xiaohongshu_client.status(start_service=True),
-                    timeout=timeout,
-                )
+                status = login_status
                 if not status.get("is_logged_in"):
-                    raise XiaohongshuError("login_required", "小红书未登录，已回退原参考图", status=401)
+                    raise XiaohongshuError("login_required", "小红书未登录，无法实时搜索真人穿搭", status=401)
 
+                rejected_feed_ids = self._xiaohongshu_rejected_feed_ids(schedule_date)
+                recent_used_feed_ids = self._xiaohongshu_recent_used_feed_ids(schedule_date)
                 favorite_items = []
                 schedule_settings = self.xiaohongshu_schedule_store.load()
-                if schedule_settings.get("prefer_creators") is True:
-                    favorite_records = [
-                        {**record, "user_id": user_id}
-                        for user_id, record in self.xiaohongshu_creator_store.load().items()
-                        if isinstance(record, dict)
-                    ]
+                favorite_records = [
+                    {**record, "user_id": user_id}
+                    for user_id, record in self.xiaohongshu_creator_store.load().items()
+                    if isinstance(record, dict)
+                ]
+                if favorite_records and schedule_settings.get("prefer_creators") is not False:
                     if favorite_records:
                         favorite_records.sort(key=lambda item: str(item.get("user_id") or ""))
                         offset = int(
@@ -8820,7 +9361,7 @@ class GalleryServer:
                         creator_name = str(selected_creator.get("nickname") or "")
                         stage = f"creator_profile:{creator_id}"
                         try:
-                            timeout = _remaining_timeout(80)
+                            timeout = _remaining_timeout(creator_profile_cap)
                             if timeout <= 0:
                                 raise asyncio.TimeoutError
                             profile = await asyncio.wait_for(
@@ -8845,7 +9386,10 @@ class GalleryServer:
                                 if isinstance(note, dict)
                             ]
                             profile_notes.sort(
-                                key=lambda item: self._xiaohongshu_schedule_candidate_score(item, query),
+                                key=lambda item: (
+                                    str(item.get("id") or "") not in recent_used_feed_ids,
+                                    self._xiaohongshu_schedule_candidate_score(item, query),
+                                ),
                                 reverse=True,
                             )
                             favorite_items = [
@@ -8870,32 +9414,74 @@ class GalleryServer:
                                 exc.message if isinstance(exc, XiaohongshuError) else "超时",
                             )
                 stage = "search"
-                started = time.monotonic()
-                logger.info(
-                    "小红书日程穿搭搜索开始: date=%s max_results=10 query=%s",
-                    schedule_date,
-                    query,
-                )
-                timeout = _remaining_timeout(150)
-                if timeout <= 0:
-                    raise asyncio.TimeoutError
+                favorite_items = [
+                    {
+                        **item,
+                        "recently_used": str(item.get("id") or "") in recent_used_feed_ids,
+                    }
+                    for item in favorite_items
+                    if str(item.get("id") or "") not in rejected_feed_ids
+                    and not self._xiaohongshu_title_is_rejected(item)
+                ]
+                search_items = []
                 search_error = None
-                try:
-                    search_items = await asyncio.wait_for(
-                        self.xiaohongshu_client.search(query, max_results=10),
-                        timeout=timeout,
+                seen_search_feed_ids = set()
+                # Use two differently phrased searches. XHS ranking can return
+                # illustration or product-heavy results for one phrasing while a
+                # human-photo-oriented variant returns real outfit bloggers.
+                search_queries = self._xiaohongshu_search_queries(query)
+                if len(search_queries) > 2:
+                    secondary_index = 1 + (
+                        len(rejected_feed_ids) // 4
+                    ) % (len(search_queries) - 1)
+                    search_queries = [search_queries[0], search_queries[secondary_index]]
+                for search_query in search_queries[:2]:
+                    if _remaining_timeout(20) <= 0:
+                        break
+                    started = time.monotonic()
+                    logger.info(
+                        "小红书日程穿搭搜索开始: date=%s max_results=10 query=%s",
+                        schedule_date,
+                        search_query,
                     )
-                except (XiaohongshuError, asyncio.TimeoutError) as exc:
-                    search_items = []
-                    search_error = exc
-                logger.info(
-                    "小红书日程穿搭搜索完成: date=%s results=%s elapsed=%.1fs",
-                    schedule_date,
-                    len(search_items),
-                    time.monotonic() - started,
-                )
+                    timeout = _remaining_timeout(min(search_cap, 55))
+                    if timeout <= 0:
+                        raise asyncio.TimeoutError
+                    try:
+                        query_items = await asyncio.wait_for(
+                            self.xiaohongshu_client.search(search_query, max_results=10),
+                            timeout=timeout,
+                        )
+                    except (XiaohongshuError, asyncio.TimeoutError) as exc:
+                        query_items = []
+                        search_error = exc
+                    logger.info(
+                        "小红书日程穿搭搜索完成: date=%s results=%s elapsed=%.1fs query=%s",
+                        schedule_date,
+                        len(query_items),
+                        time.monotonic() - started,
+                        search_query,
+                    )
+                    for item in query_items:
+                        feed_id = str(item.get("id") or "").strip()
+                        if (
+                            not feed_id
+                            or feed_id in seen_search_feed_ids
+                            or feed_id in rejected_feed_ids
+                            or self._xiaohongshu_title_is_rejected(item)
+                        ):
+                            continue
+                        seen_search_feed_ids.add(feed_id)
+                        search_items.append({
+                            **item,
+                            "matched_query": search_query,
+                            "recently_used": feed_id in recent_used_feed_ids,
+                        })
                 search_items.sort(
-                    key=lambda item: self._xiaohongshu_schedule_candidate_score(item, query),
+                    key=lambda item: (
+                        item.get("recently_used") is not True,
+                        self._xiaohongshu_schedule_candidate_score(item, query),
+                    ),
                     reverse=True,
                 )
                 seen_feed_ids = {str(item.get("id") or "") for item in favorite_items}
@@ -8904,18 +9490,30 @@ class GalleryServer:
                     for item in search_items
                     if str(item.get("id") or "") not in seen_feed_ids
                 ]
+                items.sort(
+                    key=lambda item: (
+                        item.get("recently_used") is not True,
+                        item.get("creator_priority") is True,
+                        self._xiaohongshu_schedule_candidate_score(item, query),
+                    ),
+                    reverse=True,
+                )
                 if not items:
                     if search_error is not None:
                         raise search_error
-                    raise XiaohongshuError("no_results", "没有找到合适的小红书穿搭，已回退原参考图")
+                    raise XiaohongshuError("no_results", "没有找到新的合适小红书真人穿搭")
 
-                candidates = []
+                candidates_by_note = []
                 seen_urls = set()
-                # The cover is only an entry point. A single outfit note often contains
-                # several useful full-body photos after its collage cover, so inspect
-                # multiple inner images from each strong note and validate them in batches.
-                for item in items[:6 if favorite_items else 4]:
-                    if _remaining_timeout(1) <= 0:
+                # Inspect all useful inner images from a promising note, while
+                # keeping the total downloads bounded across multiple notes.
+                max_notes = min(len(items), 4)
+                prepared_candidate_count = 0
+                for item in items[:max_notes]:
+                    if (
+                        _remaining_timeout(1) <= 0
+                        or prepared_candidate_count >= XIAOHONGSHU_MAX_VALIDATION_CANDIDATES
+                    ):
                         break
                     feed_id = str(item.get("id") or "").strip()
                     xsec_token = str(item.get("xsec_token") or "").strip()
@@ -8925,7 +9523,7 @@ class GalleryServer:
                     stage = f"detail:{feed_id}"
                     started = time.monotonic()
                     try:
-                        timeout = _remaining_timeout(30)
+                        timeout = _remaining_timeout(detail_cap)
                         if timeout <= 0:
                             raise asyncio.TimeoutError
                         detail = await asyncio.wait_for(
@@ -8955,14 +9553,33 @@ class GalleryServer:
                         and int(image.get("index") or 0) > 0
                         and str(image.get("url") or "").strip()
                     ]
+                    if not detail_images:
+                        cover_url = str(item.get("cover_url") or "").strip()
+                        if cover_url:
+                            detail_images = [{
+                                "index": 0,
+                                "url": cover_url,
+                                "width": int(item.get("width") or 0),
+                                "height": int(item.get("height") or 0),
+                            }]
                     detail_images.sort(key=self._xiaohongshu_detail_image_score, reverse=True)
+                    note_candidates = []
                     for candidate_image in detail_images:
+                        if (
+                            len(note_candidates) >= XIAOHONGSHU_MAX_IMAGES_PER_NOTE
+                            or prepared_candidate_count >= XIAOHONGSHU_MAX_VALIDATION_CANDIDATES
+                        ):
+                            break
                         image_url = str(candidate_image.get("url") or "").strip()
                         image_identity = self._xiaohongshu_image_identity(image_url)
                         if (
                             not image_url
                             or image_url in seen_urls
-                            or (cover_identity and image_identity == cover_identity)
+                            or (
+                                int(candidate_image.get("index") or 0) > 0
+                                and cover_identity
+                                and image_identity == cover_identity
+                            )
                         ):
                             continue
                         seen_urls.add(image_url)
@@ -8978,7 +9595,7 @@ class GalleryServer:
                         started = time.monotonic()
                         imported_path = ""
                         try:
-                            timeout = _remaining_timeout(20)
+                            timeout = _remaining_timeout(download_cap)
                             if timeout <= 0:
                                 raise asyncio.TimeoutError
                             downloaded = await asyncio.wait_for(
@@ -9023,7 +9640,7 @@ class GalleryServer:
                             candidate_image.get("index", ""),
                             time.monotonic() - started,
                         )
-                        candidates.append({
+                        note_candidates.append({
                             "item": {
                                 **item,
                                 "title": str(detail.get("title") or item.get("title") or "").strip(),
@@ -9033,10 +9650,23 @@ class GalleryServer:
                             "downloaded": downloaded,
                             "path": imported_path,
                         })
+                        prepared_candidate_count += 1
+                    if note_candidates:
+                        candidates_by_note.append(note_candidates)
+
+                candidates = []
+                for position in range(XIAOHONGSHU_MAX_IMAGES_PER_NOTE):
+                    for note_candidates in candidates_by_note:
+                        if position < len(note_candidates):
+                            candidates.append(note_candidates[position])
+                            if len(candidates) >= XIAOHONGSHU_MAX_VALIDATION_CANDIDATES:
+                                break
+                    if len(candidates) >= XIAOHONGSHU_MAX_VALIDATION_CANDIDATES:
+                        break
                 if not candidates:
                     raise XiaohongshuError(
                         "no_inner_images",
-                        "候选笔记没有可用的非封面正文图片，已回退原参考图",
+                        "候选笔记没有可用的真人穿搭候选图片",
                     )
 
                 validator = self.on_validate_xiaohongshu_outfit
@@ -9045,7 +9675,7 @@ class GalleryServer:
                         self._discard_xiaohongshu_candidate_path(candidate.get("path", ""))
                     raise XiaohongshuError(
                         "vision_unavailable",
-                        "穿搭图片视觉质检不可用，已回退原参考图",
+                        "穿搭图片视觉质检暂不可用",
                     )
                 stage = "vision_validation"
                 validation = {}
@@ -9060,7 +9690,7 @@ class GalleryServer:
                             [candidate["path"] for candidate in batch],
                             self.xiaohongshu_reference_dir,
                         )
-                        timeout = _remaining_timeout(60)
+                        timeout = _remaining_timeout(vision_cap)
                         if timeout <= 0:
                             raise asyncio.TimeoutError
                         batch_validation = await asyncio.wait_for(
@@ -9103,7 +9733,7 @@ class GalleryServer:
                         and (batch_validation or {}).get("clothing_clear") is True
                         and (batch_validation or {}).get("quality_sufficient") is True
                         and (batch_validation or {}).get("keyword_match") is True
-                        and batch_score >= 70
+                        and batch_score >= 65
                         and 1 <= local_index <= len(batch)
                     )
                     if accepted:
@@ -9118,15 +9748,29 @@ class GalleryServer:
                         batch_start // 4 + 1,
                         reason,
                     )
+                    self._remember_xiaohongshu_rejected_feeds(
+                        schedule_date,
+                        {
+                            str(candidate.get("item", {}).get("id") or "")
+                            for candidate in batch
+                        },
+                    )
 
                 if not selected_index:
-                    reason = "；".join(rejection_reasons)[:240] or "没有合格的单人全身穿搭照"
+                    reason = "；".join(rejection_reasons)[:240] or "没有合格的单人清晰穿搭照"
+                    self._remember_xiaohongshu_rejected_feeds(
+                        schedule_date,
+                        {
+                            str(candidate.get("item", {}).get("id") or "")
+                            for candidate in candidates
+                        },
+                    )
                     for candidate in candidates:
                         self._discard_xiaohongshu_candidate_path(candidate.get("path", ""))
                     logger.warning("小红书穿搭视觉质检未选中图片: %s", reason)
                     raise XiaohongshuError(
                         "no_qualified_full_body_image",
-                        f"没有找到合格的单人全身穿搭照：{reason}",
+                        f"没有找到合格的单人清晰全身穿搭照：{reason}",
                     )
 
                 selected_candidate = candidates[selected_index - 1]
@@ -9173,7 +9817,7 @@ class GalleryServer:
                     except OSError:
                         pass
                     self._discard_xiaohongshu_candidate_path(imported_path)
-                    raise XiaohongshuError("invalid_image", "小红书今日参考图无效，已回退原参考图") from exc
+                    raise XiaohongshuError("invalid_image", "小红书今日参考图无效") from exc
 
                 title = str(chosen.get("title") or "今日穿搭").strip()[:80]
                 author = str(chosen.get("author") or "").strip()[:60]
@@ -9223,6 +9867,7 @@ class GalleryServer:
                     })
                     return state
                 self.xiaohongshu_schedule_store.update(_save_state)
+                self._clear_xiaohongshu_rejected_feeds(schedule_date)
                 schedule_state_saved = True
                 if old_filename and old_filename != filename:
                     self._delete_xiaohongshu_reference_file(old_filename, allow_daily_schedule=True)
@@ -9238,22 +9883,22 @@ class GalleryServer:
                 return result
             except asyncio.TimeoutError:
                 message = (
-                    "小红书选图超过 "
-                    f"{selection_timeout_seconds:g} 秒，已停止并回退原参考图"
+                    f"小红书实时选图超过 {int(selection_timeout_seconds)} 秒，"
+                    "将尝试已验证的小红书穿搭"
                 )
                 logger.warning("小红书日程穿搭选择超时: stage=%s", stage)
                 self._save_xiaohongshu_schedule_error(message)
             except XiaohongshuError as exc:
                 logger.warning(
-                    "小红书日程穿搭选择失败，回退原流程: stage=%s code=%s message=%s",
+                    "小红书日程穿搭实时选择失败: stage=%s code=%s message=%s",
                     stage,
                     exc.code,
                     exc.message,
                 )
                 self._save_xiaohongshu_schedule_error(exc.message)
             except Exception as exc:
-                logger.warning("小红书日程穿搭选择异常，回退原流程: %s", exc, exc_info=True)
-                self._save_xiaohongshu_schedule_error("选择今日穿搭失败，已回退原参考图")
+                logger.warning("小红书日程穿搭选择异常: %s", exc, exc_info=True)
+                self._save_xiaohongshu_schedule_error("选择今日小红书穿搭失败")
             finally:
                 if (
                     new_schedule_filename
@@ -9271,6 +9916,19 @@ class GalleryServer:
                             logger.warning("清理未完成的小红书日程参考图失败: %s", exc)
                 for cleanup_path in cleanup_paths:
                     self._discard_xiaohongshu_candidate_path(cleanup_path)
+            cached_reference = self._recent_validated_xiaohongshu_reference(
+                schedule_date,
+                query,
+            )
+            if cached_reference:
+                logger.warning(
+                    "小红书实时选图未完成，轮换使用已验证真人穿搭: "
+                    "date=%s source_date=%s title=%s",
+                    schedule_date,
+                    cached_reference.get("cache_source_date", ""),
+                    cached_reference.get("title", ""),
+                )
+                return cached_reference
             return {}
 
     async def handle_xiaohongshu_schedule_mode(self, request: web.Request):
@@ -16524,6 +17182,10 @@ JSON 格式：
         Returns the number of archived version files removed, or None when the
         image file could not be fully removed (nothing else is touched then).
         """
+        try:
+            self.image_spool.discard(filename)
+        except Exception as exc:
+            logger.warning("Cleanup image spool record failed: %s (%s)", filename, exc)
         _, delete_errors = self._delete_image_files(filename)
         if delete_errors:
             errors.extend(delete_errors)
@@ -16554,6 +17216,7 @@ JSON 格式：
         deleted_version_count, version_errors = delete_image_versions(
             self.data_dir,
             version_records,
+            version_dir=self.image_versions_dir,
         )
         errors.extend(version_errors)
         return deleted_version_count
@@ -17422,6 +18085,18 @@ JSON 格式：
         classify_style: bool = True,
     ) -> Optional[dict]:
         """Run a pure image-generation request outside the aiohttp event loop."""
+        gallery_managed = not str(output_dir or "").strip()
+        target_dir = os.path.abspath(os.path.expanduser(
+            output_dir or self.image_spool_dir
+        ))
+        if gallery_managed:
+            storage_ready, storage_error = self.image_spool.storage_status()
+        else:
+            storage_ready, storage_error = image_storage_status({}, target_dir)
+        if not storage_ready:
+            logger.error("已阻止 Hermes 生图：图片暂存不可用，未调用上游 API: %s", storage_error)
+            return None
+
         zhuzhu_dir = os.path.join(os.path.dirname(__file__), "zhuzhu")
         if zhuzhu_dir not in sys.path:
             sys.path.insert(0, zhuzhu_dir)
@@ -17454,7 +18129,6 @@ JSON 格式：
         created_at = int(time.time())
         generation_mode = "img2img" if ref_image else "text2img"
         base_style = ""
-        target_dir = os.path.abspath(os.path.expanduser(output_dir or self.image_dir))
         os.makedirs(target_dir, exist_ok=True)
         if classify_style:
             try:
@@ -17463,9 +18137,7 @@ JSON 格式：
             except Exception as e:
                 logger.warning("Hermes image style classification failed: %s", e)
         filename = f"{filename_prefix}_{created_at}_{uuid.uuid4().hex[:8]}.png"
-        img_path = os.path.join(target_dir, filename)
-        with open(img_path, "wb") as f:
-            f.write(img_data)
+        img_path = atomic_write_bytes(target_dir, filename, img_data)
 
         try:
             with Image.open(img_path) as img:
@@ -17526,6 +18198,22 @@ JSON 格式：
             except OSError:
                 pass
             return None
+
+        if gallery_managed:
+            created = datetime.fromtimestamp(created_at, configured_timezone(self.config))
+            queue_entry = {
+                **meta_entry,
+                "id": filename,
+                "date": created.date().isoformat(),
+                "time": created.strftime("%H:%M"),
+                "image_filename": filename,
+                "image_path": f"/images/{filename}",
+                "status": "ok",
+                "storage_status": "pending_local_sync",
+            }
+            self.image_spool.enqueue(img_path, filename, queue_entry)
+            self.image_spool.sync_one(filename)
+            img_path = self._image_file_path(filename) or img_path
 
         return {
             "success": True,

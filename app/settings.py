@@ -902,6 +902,93 @@ def resolve_image_dir(config: dict, data_dir: str) -> str:
     return configured or default_image_dir(data_dir)
 
 
+def resolve_image_spool_dir(config: dict, data_dir: str) -> str:
+    """Return the local SSD directory used before images are copied to NAS."""
+    value = get_nested(config, "gallery.image_spool_dir", "")
+    configured = normalize_image_dir(value, data_dir)
+    return configured or str((Path(data_dir).expanduser() / "image_spool").resolve())
+
+
+def image_spool_limits(config: dict) -> tuple[int, int]:
+    """Return (maximum queued bytes, minimum local free bytes)."""
+    max_bytes = config_int(
+        config,
+        "gallery.image_spool_max_bytes",
+        20 * 1024 * 1024 * 1024,
+        1,
+    )
+    min_free_bytes = config_int(
+        config,
+        "gallery.image_spool_min_free_bytes",
+        2 * 1024 * 1024 * 1024,
+        0,
+    )
+    return max_bytes, min_free_bytes
+
+
+def resolve_image_versions_dir(config: dict, data_dir: str, image_dir: str) -> str:
+    """Resolve the private archive used for replaced gallery image versions."""
+    value = get_nested(config, "paths.image_versions_dir", "")
+    configured = normalize_image_dir(value, data_dir)
+    if configured:
+        return configured
+    if required_image_mount(config):
+        return str((Path(image_dir).expanduser() / ".image_versions").resolve())
+    return str((Path(data_dir).expanduser() / "image_versions").resolve())
+
+
+def required_image_mount(config: dict) -> str:
+    """Return the mount point that must back the configured image directory."""
+    value = get_nested(config, "gallery.required_image_mount", "")
+    if not _non_empty(value):
+        return ""
+    return os.path.abspath(os.path.expanduser(str(value)))
+
+
+def image_storage_status(config: dict, image_dir: str) -> tuple[bool, str]:
+    """Check that image storage is mounted, present, and writable."""
+    raw_image_dir = str(image_dir or "").strip()
+    if not raw_image_dir:
+        return False, "image directory is not configured"
+    image_dir = os.path.abspath(os.path.expanduser(raw_image_dir))
+
+    required_mount = required_image_mount(config)
+    if required_mount:
+        try:
+            Path(image_dir).resolve().relative_to(Path(required_mount).resolve())
+        except (OSError, ValueError):
+            return False, f"image directory is outside required mount: {required_mount}"
+        if not os.path.ismount(required_mount):
+            return False, f"required image mount is offline: {required_mount}"
+
+    if not os.path.isdir(image_dir):
+        return False, f"image directory is unavailable: {image_dir}"
+    if not os.access(image_dir, os.R_OK | os.W_OK):
+        return False, f"image directory is not readable and writable: {image_dir}"
+    return True, ""
+
+
+def ensure_image_storage_dir(config: dict, image_dir: str) -> tuple[bool, str]:
+    """Create image_dir only after any required network mount is confirmed."""
+    raw_image_dir = str(image_dir or "").strip()
+    if not raw_image_dir:
+        return False, "image directory is not configured"
+    image_dir = os.path.abspath(os.path.expanduser(raw_image_dir))
+    required_mount = required_image_mount(config)
+    if required_mount:
+        try:
+            Path(image_dir).resolve().relative_to(Path(required_mount).resolve())
+        except (OSError, ValueError):
+            return False, f"image directory is outside required mount: {required_mount}"
+        if not os.path.ismount(required_mount):
+            return False, f"required image mount is offline: {required_mount}"
+    try:
+        os.makedirs(image_dir, exist_ok=True)
+    except OSError as exc:
+        return False, f"cannot prepare image directory {image_dir}: {exc}"
+    return image_storage_status(config, image_dir)
+
+
 def resolve_script_dir(config: dict, config_path: str = "") -> str:
     root = resolve_project_root(config_path, config)
     value = get_nested(config, "image_gen.script_dir", "")

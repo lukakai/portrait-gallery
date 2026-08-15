@@ -47,6 +47,29 @@ class ImageVersionStorageTest(unittest.TestCase):
             self.assertEqual([], normalize_image_versions([tampered]))
             self.assertIsNone(image_version_path(str(data_dir), tampered))
 
+    def test_archive_can_use_configured_external_storage(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_dir = Path(tmpdir) / "data"
+            version_dir = Path(tmpdir) / "nas" / ".image_versions"
+            source = Path(tmpdir) / "current.png"
+            Image.new("RGB", (24, 32), (60, 90, 120)).save(source)
+
+            record = archive_image_version(
+                str(data_dir),
+                str(source),
+                version_dir=version_dir,
+                original_image_filename=source.name,
+            )
+            archived = image_version_path(
+                str(data_dir),
+                record,
+                version_dir=version_dir,
+            )
+
+            self.assertTrue(archived.is_file())
+            self.assertEqual(version_dir.resolve(), archived.parent)
+            self.assertFalse((data_dir / "image_versions").exists())
+
     def test_version_replacement_keeps_target_format_and_dimensions(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             source = Path(tmpdir) / "old.jpg"

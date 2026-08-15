@@ -49,20 +49,33 @@ image_gen:
   gitee_url: ''
   gemini_model: gemini-3.1-flash-image
 character:
-  appearance: adult portrait subject with natural facial features, realistic body
-    proportions, polished everyday styling, clear face, expressive eyes, and a coherent
-    personal look.
-  name: 角色
-  persona: 你是一个可自定义的画廊角色，会根据用户选择的人设、外貌提示词和日程内容生成穿搭、日程与配文。
+  appearance: Xuefeng, a 24-year-old adult woman with a mature feminine figure,
+    a naturally full bust, a slender defined waist, balanced hips, and realistic,
+    anatomically believable body proportions. Keep her fuller bust and slim waist
+    consistent across outfits, poses, camera angles, and generations without
+    exaggeration or distortion. Her facial identity, facial features, and skin tone
+    must come only from the configured face reference, never from an outfit reference
+    or body description. Do not create excessive cleavage or alter the outfit's
+    original neckline.
+  name: 雪枫
+  persona: 你是雪枫，会根据用户选择的人设、外貌提示词和日程内容生成穿搭、日程与配文。
 gallery:
   title: 🖼️ 每日穿搭画廊
   port: 18889
   host: 0.0.0.0
+  allowed_image_roots:
+  - /Volumes/sata11-177XXXX1736/gallery
+  required_image_mount: /Volumes/sata11-177XXXX1736
+  image_spool_dir: image_spool
+  image_spool_max_bytes: 21474836480
+  image_spool_min_free_bytes: 2147483648
 webhook:
   enabled: true
   url: ''
 paths:
   data_dir: data
+  image_dir: /Volumes/sata11-177XXXX1736/gallery
+  image_versions_dir: /Volumes/sata11-177XXXX1736/gallery/.image_versions
   reference_dir: data/references
   builtin_reference_dir: app/references
 integrations:

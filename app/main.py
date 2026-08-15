@@ -28,6 +28,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from data import DailyEntry
 from scheduler import DailyScheduler
 from image_gen import ImageGenerator
+from image_spool import ImageSpool
 from image_editing import (
     MAX_IMAGE_EDIT_SCHEDULE_DESCRIPTION_LENGTH,
     build_precision_image_edit_prompt,
@@ -391,7 +392,10 @@ def save_schedule_entry(data_dir: str, entry: DailyEntry, *, replace_guard=None)
                     if schedule_history:
                         entry_dict["schedule_history"] = schedule_history
 
-                preserve_fields = ("favorite", "source", "time", "model_name", "base_style", "reference_query")
+                preserve_fields = (
+                    "favorite", "source", "time", "model_name", "base_style", "reference_query",
+                    "storage_status", "storage_updated_at", "storage_error",
+                )
                 if not img_filename:
                     preserve_fields = preserve_fields + ("schedule_prompt", "schedule_details")
                 for field in preserve_fields:
@@ -417,6 +421,16 @@ def save_schedule_entry(data_dir: str, entry: DailyEntry, *, replace_guard=None)
 class PortraitGalleryApp:
     """主应用"""
 
+    def _image_versions_storage_dir(self) -> str:
+        configured = str(
+            getattr(getattr(self, "web_server", None), "image_versions_dir", "") or ""
+        ).strip()
+        return configured or os.path.join(self.data_dir, "image_versions")
+
+    def _set_image_output_dir(self, output_dir: str) -> None:
+        self.image_gen.set_output_dir(output_dir)
+        self.image_spool = ImageSpool(self.data_dir, output_dir, self.config)
+
     def __init__(self, config_path: str):
         self.config = load_config(config_path)
         self.config_path = config_path
@@ -439,8 +453,8 @@ class PortraitGalleryApp:
 
         # Web 服务器
         self.web_server = GalleryServer(self.config, self.data_dir, config_path)
-        self.image_gen.set_output_dir(self.web_server.image_dir)
-        self.web_server.on_image_dir_changed = self.image_gen.set_output_dir
+        self._set_image_output_dir(self.web_server.image_dir)
+        self.web_server.on_image_dir_changed = self._set_image_output_dir
         self.web_server.on_generate_today = self.generate_and_save
         self.web_server.on_generate_custom = self.generate_custom
         self.web_server.on_generate_character = self.generate_character
@@ -482,7 +496,13 @@ class PortraitGalleryApp:
         self._tomorrow_schedule_refresh_task_date = ""
         self._schedule_refresh_preserve_theme_day = False
         self._custom_caption_tasks: set[asyncio.Task] = set()
+        self._image_spool_sync_task: Optional[asyncio.Task] = None
         self.web_server.app.on_cleanup.append(self._cleanup_custom_caption_tasks)
+        self.web_server.app.on_cleanup.append(self._cleanup_image_spool_sync)
+        try:
+            self.image_spool.recover_orphans()
+        except Exception as exc:
+            logger.warning("启动时扫描本地暂存原图失败，后台将重试: %s", exc)
         self._recover_orphaned_generated_photos()
 
     def _now(self) -> datetime:
@@ -1570,6 +1590,27 @@ class PortraitGalleryApp:
             await asyncio.gather(*tasks, return_exceptions=True)
         getattr(self, "_custom_caption_tasks", set()).clear()
 
+    async def _cleanup_image_spool_sync(self, _app) -> None:
+        task = getattr(self, "_image_spool_sync_task", None)
+        if task and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._image_spool_sync_task = None
+
+    async def _image_spool_sync_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        while True:
+            try:
+                await loop.run_in_executor(None, self.image_spool.recover_orphans)
+                completed = await loop.run_in_executor(None, self.image_spool.sync_pending)
+                if completed:
+                    logger.info("本地暂存已补同步到 NAS: %s 张", len(completed))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("本地图片暂存补同步失败，稍后重试: %s", exc)
+            await asyncio.sleep(30)
+
     def _apply_custom_reference_role_guard(
         self,
         prompt: str,
@@ -2196,6 +2237,12 @@ class PortraitGalleryApp:
     def _delete_replaced_image(self, filename: str):
         if not filename:
             return
+        spool = getattr(self, "image_spool", None)
+        if spool is not None:
+            try:
+                spool.discard(filename)
+            except Exception as e:
+                logger.warning("清理被替换图片的本地暂存记录失败: %s, %s", filename, e)
         self._remove_image_metadata(filename)
         delete_files = getattr(self.web_server, "_delete_image_files", None)
         if not callable(delete_files):
@@ -2513,6 +2560,7 @@ class PortraitGalleryApp:
             archived_version = archive_image_version(
                 self.data_dir,
                 image_path,
+                version_dir=self._image_versions_storage_dir(),
                 original_image_filename=image_filename,
                 archived_at=now.isoformat(timespec="seconds"),
                 target=effective_target,
@@ -2650,7 +2698,11 @@ class PortraitGalleryApp:
 
         store.update(_merge_edit)
         if merge_state["source_changed"]:
-            delete_image_versions(self.data_dir, [archived_version])
+            delete_image_versions(
+                self.data_dir,
+                [archived_version],
+                version_dir=self._image_versions_storage_dir(),
+            )
             self._delete_replaced_image(filename)
             logger.warning(
                 "图片精准编辑结果已丢弃，源卡片在生成期间发生变化: source=%s generated=%s",
@@ -2660,6 +2712,16 @@ class PortraitGalleryApp:
             return {"status": "failed", "error": "edit_source_changed"}
 
         replacement_key = str(merge_state["replacement_key"] or replacement_key)
+
+        spool = getattr(self, "image_spool", None)
+        generated_path = self._resolve_generated_image_path(filename)
+        if spool is not None and generated_path:
+            try:
+                spool.enqueue(generated_path, filename, result)
+                spool.sync_one(filename)
+            except Exception as e:
+                logger.error("保存精准编辑结果到本地暂存失败: image=%s error=%s", filename, e)
+                return {"status": "failed", "error": "spool_persist_failed"}
 
         metadata_updater = getattr(self.web_server, "_update_image_metadata_entry", None)
         if callable(metadata_updater):
@@ -2951,6 +3013,7 @@ class PortraitGalleryApp:
             archived_version = archive_image_version(
                 self.data_dir,
                 current_image_path,
+                version_dir=self._image_versions_storage_dir(),
                 original_image_filename=image_filename,
                 archived_at=self._now().isoformat(timespec="seconds"),
                 target="reroll",
@@ -2977,7 +3040,11 @@ class PortraitGalleryApp:
         try:
             replace_image_from_version(generated_image_path, current_image_path)
         except Exception as e:
-            delete_image_versions(self.data_dir, [archived_version])
+            delete_image_versions(
+                self.data_dir,
+                [archived_version],
+                version_dir=self._image_versions_storage_dir(),
+            )
             self._delete_replaced_image(filename)
             logger.error(
                 "替换当前卡片图片失败: image=%s generated=%s error=%s",
@@ -3139,7 +3206,11 @@ class PortraitGalleryApp:
         except Exception:
             # Do not leave the card file and JSON store out of sync if the
             # persistence transaction fails after the atomic file replacement.
-            archived_path = image_version_path(self.data_dir, archived_version)
+            archived_path = image_version_path(
+                self.data_dir,
+                archived_version,
+                version_dir=self._image_versions_storage_dir(),
+            )
             if archived_path and archived_path.is_file():
                 try:
                     replace_image_from_version(archived_path, current_image_path)
@@ -3149,12 +3220,20 @@ class PortraitGalleryApp:
                         image_filename,
                         exc_info=True,
                     )
-            delete_image_versions(self.data_dir, [archived_version])
+            delete_image_versions(
+                self.data_dir,
+                [archived_version],
+                version_dir=self._image_versions_storage_dir(),
+            )
             self._delete_replaced_image(filename)
             raise
 
         if merge_state["source_changed"]:
-            archived_path = image_version_path(self.data_dir, archived_version)
+            archived_path = image_version_path(
+                self.data_dir,
+                archived_version,
+                version_dir=self._image_versions_storage_dir(),
+            )
             if archived_path and archived_path.is_file():
                 try:
                     replace_image_from_version(archived_path, current_image_path)
@@ -3164,7 +3243,11 @@ class PortraitGalleryApp:
                         image_filename,
                         exc_info=True,
                     )
-            delete_image_versions(self.data_dir, [archived_version])
+            delete_image_versions(
+                self.data_dir,
+                [archived_version],
+                version_dir=self._image_versions_storage_dir(),
+            )
             self._delete_replaced_image(filename)
             logger.warning(
                 "重抽结果已丢弃，源卡片在生成期间发生变化: source=%s generated=%s",
@@ -3172,6 +3255,14 @@ class PortraitGalleryApp:
                 filename,
             )
             return {"status": "failed", "error": "reroll_source_changed"}
+
+        spool = getattr(self, "image_spool", None)
+        if spool is not None and spool.has_pending(image_filename):
+            try:
+                spool.enqueue(current_image_path, image_filename, result)
+            except Exception as e:
+                logger.error("刷新重抽图片的本地暂存记录失败: %s, %s", image_filename, e)
+                return {"status": "failed", "error": "spool_refresh_failed"}
 
         # The generator writes metadata under its temporary filename. Move it
         # onto the stable card filename, then remove the temporary artifact.
@@ -3699,7 +3790,7 @@ class PortraitGalleryApp:
     def _get_photo_job_limit(self) -> int:
         if hasattr(self.web_server, "get_photo_job_limit"):
             return self.web_server.get_photo_job_limit()
-        return int(self.config.get("config", {}).get("photo_job_limit", 6))
+        return int(self.config.get("config", {}).get("photo_job_limit", 8))
 
     def _photo_image_exists(self, filename: str) -> bool:
         if not filename:
@@ -3709,8 +3800,7 @@ class PortraitGalleryApp:
             path = os.path.basename(filename)
         if os.path.isabs(path):
             return os.path.isfile(path)
-        image_dir = getattr(self.web_server, "image_dir", os.path.join(self.data_dir, "images"))
-        return os.path.isfile(os.path.join(image_dir, os.path.basename(path)))
+        return bool(self._photo_image_path(path))
 
     def _photo_image_path(self, filename_or_path: str) -> str:
         raw = str(filename_or_path or "").strip()
@@ -3793,6 +3883,12 @@ class PortraitGalleryApp:
             )
         except Exception as exc:
             logger.warning("保存图片投递元数据失败: image=%s error=%s", filename, exc)
+        spool = getattr(self, "image_spool", None)
+        if spool is not None:
+            try:
+                spool.update_entry(filename, patch)
+            except Exception as exc:
+                logger.warning("保存本地暂存图片投递状态失败: image=%s error=%s", filename, exc)
 
     def _record_photo_delivery_failure(
         self,
@@ -4540,8 +4636,8 @@ class PortraitGalleryApp:
     def _today_schedule_text(self, schedule_date: str = "") -> str:
         return self._today_schedule_entry(schedule_date).get("schedule", "")
 
-    def update_photo_plan(self, time_text: str, activity: str) -> dict:
-        """Update one activity line in today's saved schedule and pending photo job."""
+    def update_photo_plan(self, time_text: str, activity: str, schedule_date: str = "") -> dict:
+        """Update one activity line in today's or tomorrow's saved schedule."""
         normalized_time = normalize_schedule_clock(time_text)
         activity = repair_mojibake_text(re.sub(r"\s+", " ", str(activity or "").strip())).strip()
         if not normalized_time:
@@ -4549,29 +4645,43 @@ class PortraitGalleryApp:
         if not activity:
             return {"status": "error", "time": normalized_time, "message": "empty_activity"}
 
-        today_str = self._today().isoformat()
-        result = {"status": "not_found", "time": normalized_time}
+        today = self._today()
+        requested_date = str(schedule_date or "").strip()
+        if requested_date:
+            try:
+                target_date = date.fromisoformat(requested_date)
+            except ValueError:
+                return {"status": "error", "time": normalized_time, "message": "invalid_date"}
+            if target_date not in {today, today + timedelta(days=1)}:
+                return {"status": "error", "time": normalized_time, "message": "invalid_date"}
+        else:
+            target_date = today
+        target_date_str = target_date.isoformat()
+        result = {"status": "not_found", "date": target_date_str, "time": normalized_time}
 
         def _update(all_data):
             if not isinstance(all_data, dict):
                 all_data = {}
 
             schedule_key = ""
-            if self._is_usable_schedule_entry(all_data.get(today_str)):
-                schedule_key = today_str
+            if self._is_usable_schedule_entry(all_data.get(target_date_str)):
+                schedule_key = target_date_str
             if not schedule_key:
                 for key, entry in all_data.items():
                     if (
                         isinstance(entry, dict)
                         and not entry.get("image_filename")
-                        and entry.get("date") == today_str
+                        and entry.get("date") == target_date_str
                         and self._is_usable_schedule_entry(entry)
                     ):
                         schedule_key = key
                         break
 
             if not schedule_key:
-                result.update({"status": "not_found", "message": "today_schedule_not_found"})
+                result.update({
+                    "status": "not_found",
+                    "message": "today_schedule_not_found" if target_date == today else "schedule_not_found",
+                })
                 return all_data
 
             entry = dict(all_data.get(schedule_key) or {})
@@ -4614,7 +4724,19 @@ class PortraitGalleryApp:
         if result.get("status") != "ok":
             return result
 
-        slot_key = f"{today_str} {normalized_time}"
+        # Tomorrow has no active APScheduler photo job yet. Its persisted
+        # schedule is updated above; today's failed/job metadata stays intact.
+        if target_date != today:
+            result["job_updated"] = False
+            logger.info(
+                "日程计划已编辑: date=%s time=%s activity=%s",
+                target_date_str,
+                normalized_time,
+                activity[:40],
+            )
+            return result
+
+        slot_key = f"{target_date_str} {normalized_time}"
         failed = self._failed_photo_jobs.get(slot_key)
         if isinstance(failed, dict):
             failed["activity"] = activity
@@ -6135,6 +6257,8 @@ class PortraitGalleryApp:
         site = web.TCPSite(runner, self.web_server.host, self.web_server.port)
         await site.start()
         logger.info(f"画廊启动: http://{self.web_server.host}:{self.web_server.port}")
+
+        self._image_spool_sync_task = asyncio.create_task(self._image_spool_sync_loop())
 
         await self._restore_daily_schedule_state()
 

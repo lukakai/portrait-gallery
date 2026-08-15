@@ -19,7 +19,12 @@ IMAGE_VERSION_FILE_RE = re.compile(
 )
 
 
-def image_versions_dir(data_dir: str) -> Path:
+def image_versions_dir(
+    data_dir: str,
+    version_dir: str | Path | None = None,
+) -> Path:
+    if version_dir:
+        return Path(version_dir).expanduser().resolve()
     data_root = Path(data_dir).expanduser().resolve()
     archive_dir = (data_root / "image_versions").resolve()
     try:
@@ -83,6 +88,7 @@ def archive_image_version(
     data_dir: str,
     source_path: str,
     *,
+    version_dir: str | Path | None = None,
     original_image_filename: str,
     archived_at: str = "",
     target: str = "",
@@ -99,7 +105,7 @@ def archive_image_version(
     if extension not in IMAGE_VERSION_EXTENSIONS:
         raise ValueError("unsupported_image_extension")
 
-    archive_dir = image_versions_dir(data_dir)
+    archive_dir = image_versions_dir(data_dir, version_dir)
     archive_dir.mkdir(parents=True, exist_ok=True)
     version_id = uuid.uuid4().hex
     archive_filename = f"{version_id}{extension}"
@@ -142,13 +148,18 @@ def archive_image_version(
     return normalize_image_versions([record])[0]
 
 
-def image_version_path(data_dir: str, record: dict) -> Path | None:
+def image_version_path(
+    data_dir: str,
+    record: dict,
+    *,
+    version_dir: str | Path | None = None,
+) -> Path | None:
     """Resolve one validated archive record inside the private version dir."""
     normalized = normalize_image_versions([record])
     if not normalized:
         return None
     try:
-        archive_dir = image_versions_dir(data_dir)
+        archive_dir = image_versions_dir(data_dir, version_dir)
     except ValueError:
         return None
     candidate = (archive_dir / normalized[0]["archive_filename"]).resolve()
@@ -159,14 +170,20 @@ def image_version_path(data_dir: str, record: dict) -> Path | None:
     return candidate
 
 
-def find_image_version(data_dir: str, records, version_id: str) -> tuple[dict, Path] | None:
+def find_image_version(
+    data_dir: str,
+    records,
+    version_id: str,
+    *,
+    version_dir: str | Path | None = None,
+) -> tuple[dict, Path] | None:
     normalized_id = str(version_id or "").strip().lower()
     if not IMAGE_VERSION_ID_RE.fullmatch(normalized_id):
         return None
     for record in normalize_image_versions(records):
         if record["id"] != normalized_id:
             continue
-        path = image_version_path(data_dir, record)
+        path = image_version_path(data_dir, record, version_dir=version_dir)
         if path and path.is_file():
             return record, path
         return None
@@ -230,12 +247,17 @@ def replace_image_from_version(source_path: str | Path, target_path: str | Path)
         raise
 
 
-def delete_image_versions(data_dir: str, records) -> tuple[int, list[str]]:
+def delete_image_versions(
+    data_dir: str,
+    records,
+    *,
+    version_dir: str | Path | None = None,
+) -> tuple[int, list[str]]:
     """Delete validated archive files, returning a count and any I/O errors."""
     deleted = 0
     errors = []
     for record in normalize_image_versions(records):
-        path = image_version_path(data_dir, record)
+        path = image_version_path(data_dir, record, version_dir=version_dir)
         if not path or not path.exists():
             continue
         try:

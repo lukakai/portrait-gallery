@@ -20790,14 +20790,16 @@ function loadScheduleEggData(options) {
     var isFutureSchedule = target === 'tomorrow';
     var eggTitle = document.querySelector('#eggOverlay .egg-header h2');
     if (eggTitle) eggTitle.textContent = isFutureSchedule ? '✨ 第二天主题日日程' : '🌸 今日日程彩蛋';
-    var maxDaily = Math.max(1, Math.min(9, parseInt((jobsData && jobsData.max_daily) || 6, 10) || 6));
+    var maxDaily = Math.max(1, parseInt((jobsData && jobsData.max_daily) || 8, 10) || 8);
     var minDaily = Math.max(1, parseInt((jobsData && jobsData.min) || 1, 10) || 1);
-    var maxCap = Math.max(minDaily, Math.min(9, parseInt((jobsData && jobsData.max) || 9, 10) || 9));
+    var maxCap = Math.max(minDaily, parseInt((jobsData && jobsData.max) || 24, 10) || 24);
     var completedToday = Math.max(0, parseInt((jobsData && jobsData.completed_today) || 0, 10) || 0);
     var activeToday = Math.max(0, parseInt((jobsData && jobsData.active_today) || 0, 10) || 0);
     var failedToday = Math.max(0, parseInt((jobsData && jobsData.failed_today) || 0, 10) || 0);
     var plannedToday = Math.max(completedToday + activeToday + failedToday, parseInt((jobsData && jobsData.planned_today) || 0, 10) || 0);
     var remainingToday = Math.max(0, parseInt((jobsData && jobsData.remaining_today) || (maxDaily - plannedToday), 10) || 0);
+    var localSync = (jobsData && jobsData.local_sync) || {};
+    var localSyncPending = Math.max(0, parseInt(localSync.pending_count || 0, 10) || 0);
 
     if (!detail || (detail.status !== 'ok' && detail.status !== 'no_schedule')) {
       body.innerHTML = '<div class="egg-empty"><div class="icon">😴</div><p>今天还没有生成日程哦～<br>每天早上 7 点自动生成！</p></div>';
@@ -21009,6 +21011,25 @@ function loadScheduleEggData(options) {
         photo: photo,
       });
     }
+
+    // 明日尚未启动 APScheduler 任务，也不会有今日照片可复用；
+    // 预告仍应根据明日已生成的日程展示完整待执行列表。
+    if (isFutureSchedule) {
+      for (var futurePlanIndex = 0; futurePlanIndex < schedule.length; futurePlanIndex++) {
+        var futureScheduleItem = schedule[futurePlanIndex];
+        var futurePlanTime = extractJobTime(futureScheduleItem.time);
+        if (!futurePlanTime || planSeen[futurePlanTime]) continue;
+        planSeen[futurePlanTime] = true;
+        planItems.push({
+          time: futurePlanTime,
+          activity: futureScheduleItem.activity || '',
+          theme: inferTheme(futurePlanTime),
+          status: 'scheduled',
+          photo: null,
+          job: null,
+        });
+      }
+    }
     planItems.sort(function(a, b) { return timeSortValue(a.time) - timeSortValue(b.time); });
 
     // 显示今日真实生图计划
@@ -21018,6 +21039,7 @@ function loadScheduleEggData(options) {
     var usageText = isFutureSchedule ? '将在当天按日程时间生成' : ('已创建 ' + plannedToday + '/' + maxDaily + ' · 已完成 ' + completedToday);
     if (!isFutureSchedule && activeToday > 0) usageText += ' · 待执行 ' + activeToday;
     if (!isFutureSchedule && retryableToday > 0) usageText += ' · 可重试 ' + retryableToday;
+    if (!isFutureSchedule && localSyncPending > 0) usageText += ' · 本机待同步 ' + localSyncPending;
     html += '<div class="egg-limit-control"' + (isFutureSchedule ? ' style="display:none"' : '') + '>';
     html += '<span>计划上限</span>';
     html += '<input class="egg-limit-input" id="eggPhotoLimit" type="number" min="' + minDaily + '" max="' + maxCap + '" step="1" value="' + maxDaily + '">';
@@ -21035,6 +21057,7 @@ function loadScheduleEggData(options) {
         var planM = parseInt(planParts[1] || '0', 10);
         var planPast = (nowH > planH) || (nowH === planH && nowM >= planM);
         var planPhoto = plan.photo;
+        var planLocalPending = !!(planPhoto && planPhoto.storage_status === 'pending_local_sync');
         var planDeliveryFailed = plan.status === 'delivery_failed';
         var planSending = plan.status === 'sending';
         var planDone = !planDeliveryFailed && !planSending && (!!planPhoto || plan.status === 'done');
@@ -21047,8 +21070,8 @@ function loadScheduleEggData(options) {
         var planErrorText = planFailed ? summarizePhotoJobError(plan.job || plan) : (planRunningRetryable ? '生成状态卡住，可以重试' : '');
 
         var planRetryable = !planDone && !planScheduled && !planSending && (!planRunning || planRunningRetryable) && (planSkipped || planFailed || planPast || planRunningRetryable);
-        var planStatusCls = planDone ? 'done' : (planRunningRetryable ? 'failed' : (planRunning ? 'running' : (planFailed ? 'failed' : ((planSkipped || (planPast && !planScheduled)) ? 'past' : 'pending'))));
-        var planStatusText = planDone ? '✅ 已完成' : (planDeliveryFailed ? '⚠️ 发送失败' : (planSending ? '⏳ 发送中' : (planRunningRetryable ? '⚠️ 卡住' : (planRunning ? '⏳ 生成中' : (planFailed ? '⚠️ 失败' : (planSkipped ? '⌛ 已过未排' : (planScheduled ? '⏳ 待执行' : (planPast ? '⏳ 已过' : '⏳ 待执行'))))))));
+        var planStatusCls = planLocalPending ? 'pending' : (planDone ? 'done' : (planRunningRetryable ? 'failed' : (planRunning ? 'running' : (planFailed ? 'failed' : ((planSkipped || (planPast && !planScheduled)) ? 'past' : 'pending')))));
+        var planStatusText = planLocalPending ? '💾 本机已保存，等待 NAS' : (planDone ? '✅ 已完成' : (planDeliveryFailed ? '⚠️ 发送失败' : (planSending ? '⏳ 发送中' : (planRunningRetryable ? '⚠️ 卡住' : (planRunning ? '⏳ 生成中' : (planFailed ? '⚠️ 失败' : (planSkipped ? '⌛ 已过未排' : (planScheduled ? '⏳ 待执行' : (planPast ? '⏳ 已过' : '⏳ 待执行')))))))));
 
         html += '<div class="egg-photo-item">';
         html += '<span class="egg-photo-status-badge ' + planStatusCls + '">' + planStatusText + '</span>';
@@ -22098,7 +22121,11 @@ function savePhotoPlanActivity(timeText, activity, holder, previousActivity) {
   fetch('/api/photo-jobs/plan', {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ time: timeText, activity: activity })
+    body: JSON.stringify({
+      time: timeText,
+      activity: activity,
+      date: themeDayScheduleDate()
+    })
   }).then(function(r) {
     return r.json().then(function(data) {
       if (!r.ok) throw new Error(data.message || data.error || 'save_failed');
@@ -22112,6 +22139,7 @@ function savePhotoPlanActivity(timeText, activity, holder, previousActivity) {
     restorePhotoPlanActivity(holder, previousActivity || '');
     var message = e && e.message ? e.message : 'save_failed';
     if (message === 'schedule_time_not_found') message = '没有找到这条计划';
+    else if (message === 'schedule_not_found') message = '目标日期还没有生成日程';
     else if (message === 'empty_activity') message = '计划内容不能为空';
     else if (message === 'activity_too_long') message = '计划内容太长了';
     showToast('保存失败：' + message);
@@ -22252,7 +22280,7 @@ function savePhotoJobLimit() {
   if (!input) return;
 
   var minVal = parseInt(input.getAttribute('min') || '1', 10);
-  var maxVal = parseInt(input.getAttribute('max') || '6', 10);
+  var maxVal = parseInt(input.getAttribute('max') || '24', 10);
   var value = parseInt(input.value, 10);
   if (isNaN(value)) value = maxVal;
   value = Math.max(minVal, Math.min(maxVal, value));
