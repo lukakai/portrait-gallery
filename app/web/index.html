@@ -6122,7 +6122,7 @@ textarea:focus-visible,
   }
 }
 
-/* 🐷 日程彩蛋弹窗 */
+/* 🌸 日程彩蛋弹窗 */
 .egg-overlay { position: fixed; inset: 0; background: rgba(32,20,42,0.42); backdrop-filter: none; -webkit-backdrop-filter: none; z-index: 9999; display: flex; align-items: center; justify-content: center; opacity: 0; pointer-events: none; transition: opacity 0.18s ease; padding: 14px; box-sizing: border-box; }
 .egg-overlay.show { opacity: 1; pointer-events: auto; }
 .egg-card { background: linear-gradient(180deg, #fff, #fff9fc 78%, #fbf8ff); border: 1px solid rgba(255,255,255,0.75); border-radius: 20px; width: min(520px, calc(100vw - 28px)); min-width: 0; max-height: min(82vh, 720px); overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; box-shadow: 0 18px 46px rgba(67,42,91,0.22), 0 0 0 1px rgba(192,132,252,0.08); transform: translateY(12px); opacity: 0; transition: transform 0.18s ease, opacity 0.18s ease; contain: layout paint; }
@@ -6144,7 +6144,6 @@ textarea:focus-visible,
   color: #302a35;
   letter-spacing: 0;
 }
-.egg-theme-day-controls:not(.is-enabled) .egg-theme-day-disclosure,
 .egg-theme-day-controls:not(.is-enabled) .egg-theme-day-manual-section {
   display: none;
 }
@@ -7816,11 +7815,11 @@ textarea:focus-visible,
     <div class="auth-status" id="authStatus"></div>
   </form>
 </div>
-<!-- 🐷 日程彩蛋弹窗 -->
+<!-- 🌸 日程彩蛋弹窗 -->
 <div class="egg-overlay" id="eggOverlay">
   <div class="egg-card">
     <div class="egg-header">
-      <h2>🐷 今日日程彩蛋</h2>
+      <h2>🌸 今日日程彩蛋</h2>
       <div class="egg-date-row">
         <div class="egg-date" id="eggDate"></div>
         <button class="egg-refresh-btn" title="重新生成当天日程" aria-label="重新生成当天日程">
@@ -7838,7 +7837,7 @@ textarea:focus-visible,
               <span class="egg-theme-day-title">主题模式</span>
               <span class="egg-theme-day-state" id="eggThemeDayState">自动主题已开启</span>
             </div>
-            <div class="egg-theme-day-hint" id="eggThemeDayHint">自动主题已开启，每天随机选择一条主题主线并生成完整日程；关闭开关后可手动指定主题或选择小红书穿搭</div>
+            <div class="egg-theme-day-hint" id="eggThemeDayHint">自动主题会每天随机生成主题主线；也可以直接点击下方“手动选择日程”指定主题或小红书穿搭</div>
           </div>
         </div>
         <label class="sk-switch egg-theme-day-switch" for="eggThemeDayEnabled" aria-label="自动主题开关；关闭后进入手动主题" aria-describedby="eggThemeDayHint">
@@ -7854,7 +7853,7 @@ textarea:focus-visible,
         </div>
       </div>
       <button class="egg-theme-day-disclosure" id="eggThemeDayManualToggle" type="button" aria-expanded="false" aria-controls="eggThemeDayManualSection" onclick="toggleThemeDayManualSection()">
-        <span><i class="fa-solid fa-pen" aria-hidden="true"></i>主题设定</span>
+        <span><i class="fa-solid fa-pen" aria-hidden="true"></i>手动选择日程</span>
         <i class="fa-solid fa-chevron-down egg-theme-day-disclosure-icon" aria-hidden="true"></i>
       </button>
       <div class="egg-theme-day-manual-section" id="eggThemeDayManualSection" hidden>
@@ -8000,7 +7999,7 @@ textarea:focus-visible,
 
 <div class="header">
   <div class="header-left">
-      <h1 style="user-select:none;"><span class="app-logo" id="appHeaderLogo" aria-hidden="true">🐷</span><span id="appHeaderTitle">穿搭画廊</span> <span class="version-tag" id="versionTag">v1.3.7</span></h1>
+      <h1 style="user-select:none;"><span class="app-logo" id="appHeaderLogo" aria-hidden="true">🌸</span><span id="appHeaderTitle">穿搭画廊</span> <span class="version-tag" id="versionTag">v1.3.7</span></h1>
   </div>
   <div class="tabs">
     <button class="tab has-badge" data-tab="gallery" onclick="switchTab('gallery')" ondblclick="showUnfavoriteGallery(event)"><span class="tab-label"><span class="tab-icon" aria-hidden="true">✨</span><span class="tab-text">全部</span></span><span class="tab-badge" id="badge-all">0</span></button>
@@ -11103,7 +11102,7 @@ function characterDetailVisualHtml(item) {
 }
 
 function characterDetailPlaceholderHtml() {
-  return `<div class="character-detail-placeholder"><span class="avatar" aria-hidden="true">🐷</span><span>暂无角色图</span></div>`;
+  return `<div class="character-detail-placeholder"><span class="avatar" aria-hidden="true">🌸</span><span>暂无角色图</span></div>`;
 }
 
 function openCharacterDetail(characterId) {
@@ -20071,7 +20070,7 @@ document.addEventListener("keydown", e => {
   });
 })();
 
-// 🐷 日程彩蛋弹窗（左上角 logo 点击触发）
+// 🌸 日程彩蛋弹窗（左上角 logo 点击触发）
 function escapeHtml(s) { var d=document.createElement('div'); d.appendChild(document.createTextNode(s)); return d.innerHTML; }
 function escapeAttr(s) { return escapeHtml(s).replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
 function jsStringArg(s) { return escapeAttr(JSON.stringify(String(s || ""))); }
@@ -20233,10 +20232,8 @@ function renderThemeDayEnabled() {
   var manualSection = document.getElementById('eggThemeDayManualSection');
   var generateLabel = document.getElementById('eggThemeDayGenerateLabel');
   var interactionLocked = themeDayBusy || themeDayManualReferenceBusy || themeDayStateBusy;
-  if (!themeDayManualMode) themeDayManualExpanded = false;
   var manualExpanded = themeDayManualMode && themeDayManualExpanded;
   var controls = [
-    'eggThemeDayManualToggle',
     'eggThemeDayInput',
     'eggThemeDayGenerateBtn',
     'eggThemeDayManualBtn',
@@ -20254,6 +20251,10 @@ function renderThemeDayEnabled() {
   }
   if (manualToggle) {
     manualToggle.setAttribute('aria-expanded', manualExpanded ? 'true' : 'false');
+    manualToggle.disabled = interactionLocked;
+    manualToggle.title = themeDayManualMode
+      ? (manualExpanded ? '收起手动日程选项' : '展开手动日程选项')
+      : '切换到手动模式并展开日程选项';
   }
   if (manualSection) manualSection.hidden = !manualExpanded;
   if (state) state.textContent = interactionLocked ? '处理中' : (themeDayManualMode ? '手动主题' : '自动主题已开启');
@@ -20279,8 +20280,16 @@ function renderThemeDayEnabled() {
   });
 }
 
-function toggleThemeDayManualSection() {
-  if (!themeDayManualMode || themeDayBusy || themeDayManualReferenceBusy || themeDayStateBusy) return;
+async function toggleThemeDayManualSection() {
+  if (themeDayBusy || themeDayManualReferenceBusy || themeDayStateBusy) return;
+  if (!themeDayManualMode) {
+    await setThemeDayAutomatic(false);
+    if (themeDayManualMode) {
+      themeDayManualExpanded = true;
+      renderThemeDayEnabled();
+    }
+    return;
+  }
   themeDayManualExpanded = !themeDayManualExpanded;
   renderThemeDayEnabled();
 }
@@ -20291,7 +20300,7 @@ async function loadThemeDayState() {
     var data = await response.json().catch(function() { return {}; });
     if (!response.ok) throw new Error(data.message || data.error || 'HTTP ' + response.status);
     themeDayManualMode = data.mode === 'manual' || data.enabled === true;
-    themeDayManualExpanded = false;
+    themeDayManualExpanded = themeDayManualMode;
     renderThemeDayEnabled();
     await loadThemeDayManualReference();
   } catch (error) {
@@ -20314,7 +20323,7 @@ async function setThemeDayAutomatic(automaticEnabled) {
   var previousManualMode = themeDayManualMode;
   var previousManualExpanded = themeDayManualExpanded;
   themeDayManualMode = !Boolean(automaticEnabled);
-  themeDayManualExpanded = false;
+  themeDayManualExpanded = themeDayManualMode;
   themeDayStateBusy = true;
   renderThemeDayEnabled();
   var status = document.getElementById('eggThemeDayStatus');
@@ -20336,6 +20345,7 @@ async function setThemeDayAutomatic(automaticEnabled) {
     var data = await response.json().catch(function() { return {}; });
     if (!response.ok) throw new Error(data.message || data.error || 'HTTP ' + response.status);
     themeDayManualMode = data.mode === 'manual' || data.enabled === true;
+    themeDayManualExpanded = themeDayManualMode;
     if (status) {
       status.classList.remove('error');
       status.textContent = themeDayManualMode

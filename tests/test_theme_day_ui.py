@@ -10,6 +10,11 @@ class ThemeDayUiContractTest(unittest.TestCase):
     def setUpClass(cls):
         cls.html = (APP_DIR / "web" / "index.html").read_text(encoding="utf-8")
 
+    def test_gallery_brand_uses_flower_instead_of_pig(self):
+        self.assertIn('id="appHeaderLogo" aria-hidden="true">🌸</span>', self.html)
+        self.assertIn('<h2>🌸 今日日程彩蛋</h2>', self.html)
+        self.assertNotIn('>🐷</span>', self.html)
+
     def test_theme_day_controls_keep_visual_hierarchy_and_accessible_state(self):
         start = self.html.index('<div class="egg-theme-day-controls"')
         end = self.html.index('<div class="egg-body"', start)
@@ -23,6 +28,7 @@ class ThemeDayUiContractTest(unittest.TestCase):
             'class="egg-theme-day-target-group" role="group" aria-label="日程预览日期"',
             'id="eggThemeDayManualToggle" type="button" aria-expanded="false"',
             'aria-controls="eggThemeDayManualSection"',
+            '手动选择日程',
             'id="eggThemeDayManualSection" hidden',
             'aria-controls="eggThemeDayXhsPicker" aria-expanded="false"',
             'id="eggThemeDayStatus" role="status" aria-live="polite"',
@@ -63,20 +69,29 @@ class ThemeDayUiContractTest(unittest.TestCase):
         self.assertEqual(controls.count('data-theme-target="today"'), 1)
         self.assertEqual(controls.count('data-theme-target="tomorrow"'), 1)
 
-    def test_manual_theme_settings_require_explicit_disclosure(self):
+    def test_manual_theme_entry_stays_visible_and_switches_modes(self):
         self.assertIn("let themeDayManualExpanded = false", self.html)
-        self.assertIn("function toggleThemeDayManualSection()", self.html)
+        self.assertIn("async function toggleThemeDayManualSection()", self.html)
+        self.assertNotIn(
+            ".egg-theme-day-controls:not(.is-enabled) .egg-theme-day-disclosure,",
+            self.html,
+        )
+        toggle_start = self.html.index("async function toggleThemeDayManualSection()")
+        toggle_end = self.html.index("async function loadThemeDayState()", toggle_start)
+        toggle_handler = self.html[toggle_start:toggle_end]
+        self.assertIn("if (!themeDayManualMode)", toggle_handler)
+        self.assertIn("await setThemeDayAutomatic(false)", toggle_handler)
+        self.assertIn("themeDayManualExpanded = true", toggle_handler)
         self.assertIn(
             "themeDayManualExpanded = !themeDayManualExpanded",
-            self.html,
+            toggle_handler,
         )
         self.assertIn(
             ".egg-theme-day-manual-section[hidden] { display: none; }",
             self.html,
         )
-        self.assertIn("themeDayManualExpanded = false", self.html)
 
-    def test_schedule_egg_reopens_with_manual_settings_collapsed(self):
+    def test_schedule_egg_reopens_using_persisted_manual_mode(self):
         open_start = self.html.index("function openScheduleEgg()")
         open_end = self.html.index("function refreshScheduleEgg()", open_start)
         open_handler = self.html[open_start:open_end]
@@ -90,6 +105,11 @@ class ThemeDayUiContractTest(unittest.TestCase):
         )
         self.assertIn("themeDayManualExpanded = false", close_handler)
         self.assertIn("renderThemeDayEnabled()", close_handler)
+
+        load_start = self.html.index("async function loadThemeDayState()")
+        load_end = self.html.index("async function setThemeDayAutomatic", load_start)
+        load_handler = self.html[load_start:load_end]
+        self.assertIn("themeDayManualExpanded = themeDayManualMode", load_handler)
 
     def test_schedule_refresh_targets_active_preview_day(self):
         self.assertIn(
@@ -160,7 +180,7 @@ class ThemeDayUiContractTest(unittest.TestCase):
             self.html,
         )
         self.assertIn(
-            "自动主题已开启，每天随机选择一条主题主线并生成完整日程",
+            "自动主题会每天随机生成主题主线",
             self.html,
         )
         self.assertIn(
