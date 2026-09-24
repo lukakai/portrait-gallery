@@ -691,6 +691,74 @@ class PortraitGalleryImageEditTest(unittest.IsolatedAsyncioTestCase):
             ensure_reference.assert_not_awaited()
             self.assertEqual("xiaohongshu_schedule", result["selected_reference"]["selection_mode"])
 
+    async def test_today_reroll_keeps_identity_when_outfit_reference_is_disabled(self):
+        with tempfile.TemporaryDirectory(prefix="portrait-gallery-identity-reroll-") as temp_dir:
+            data_dir = Path(temp_dir) / "data"
+            image_dir = data_dir / "images"
+            image_dir.mkdir(parents=True)
+            current_filename = "scheduled.png"
+            generated_filename = "scheduled-rerolled.png"
+            current_path = image_dir / current_filename
+            generated_path = image_dir / generated_filename
+            face_path = data_dir / "reference_face_faceonly.jpg"
+            Image.new("RGB", (48, 64), (200, 210, 220)).save(current_path)
+            Image.new("RGB", (48, 64), (40, 60, 80)).save(generated_path)
+            Image.new("RGB", (48, 48), (120, 100, 80)).save(face_path)
+
+            app = PortraitGalleryApp.__new__(PortraitGalleryApp)
+            app.data_dir = str(data_dir)
+            app.config = {}
+            today = app._today().isoformat()
+            ScheduleStore(str(data_dir)).save({
+                today: {
+                    "date": today,
+                    "status": "ok",
+                    "outfit_style": "自定义",
+                    "outfit_reference_disabled": True,
+                    "outfit_reference_disabled_reason": "manual_outfit_edit",
+                    "schedule": "10:27 在咖啡馆阅读",
+                },
+                "card": {
+                    "id": current_filename,
+                    "date": today,
+                    "time": "10:27",
+                    "image_filename": current_filename,
+                    "image_path": f"/images/{current_filename}",
+                    "prompt": "stored scheduled portrait prompt",
+                    "status": "ok",
+                    "source": "cron",
+                    "schedule_time": "10:27 在咖啡馆阅读",
+                },
+            })
+            ImageMetadataStore(str(data_dir)).save({
+                current_filename: {
+                    "model": "gpt-image-2",
+                    "prompt": "stored scheduled portrait prompt",
+                },
+            })
+            app.web_server = SimpleNamespace(
+                _image_file_path=lambda filename: (
+                    str(current_path) if filename == current_filename else ""
+                ),
+                _delete_image_files=Mock(return_value=([generated_filename], [])),
+                _preferred_xiaohongshu_identity_reference=Mock(return_value=str(face_path)),
+            )
+            app.image_gen = SimpleNamespace(
+                default_engine="gptimage",
+                output_dir=str(image_dir),
+                generate=AsyncMock(return_value=generated_filename),
+            )
+            app._select_reference_for_generation = AsyncMock(return_value={})
+
+            result = await app.reroll_image(current_filename)
+
+            call = app.image_gen.generate.await_args
+            self.assertEqual(str(face_path), call.kwargs["ref_image"])
+            self.assertIsNone(call.kwargs["ref_images"])
+            self.assertFalse(call.kwargs["xiaohongshu_outfit_reference"])
+            app._select_reference_for_generation.assert_not_awaited()
+            self.assertEqual("schedule_identity", result["selected_reference"]["selection_mode"])
+
 
 class ImageEditEndpointTest(unittest.IsolatedAsyncioTestCase):
     @staticmethod

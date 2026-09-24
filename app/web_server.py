@@ -41,6 +41,8 @@ import aiohttp
 from aiohttp import web
 from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 
+from llm_helpers import model_unavailable
+from delivery import is_ambiguous_delivery_timeout
 from characters import (
     LOCAL_CHARACTER_SOURCE,
     delete_manual_character,
@@ -91,6 +93,7 @@ from reference_profiles import (
 from store import ImageMetadataStore, LockedJsonDictStore, ScheduleStore
 from text_repair import repair_mojibake_text
 from xiaohongshu_client import XiaohongshuClient, XiaohongshuError
+from zhuzhu.core import build_caption_fallback
 from settings import (
     DEFAULT_GITEE_IMAGE_URL,
     DEFAULT_OUTFIT_STYLES,
@@ -316,6 +319,7 @@ VIDEO_METADATA_FIELDS = (
     "video_history",
 )
 XIAOHONGSHU_SCHEDULE_REFERENCE_RETENTION_DAYS = 14
+XIAOHONGSHU_FALLBACK_REUSE_BLOCK_DAYS = 7
 XIAOHONGSHU_MAX_IMAGES_PER_NOTE = 8
 XIAOHONGSHU_MAX_VALIDATION_CANDIDATES = 8
 XIAOHONGSHU_REJECTED_TITLE_KEYWORDS = (
@@ -492,6 +496,7 @@ class GalleryServer:
         self.picxazz_sync = PicxazzSyncClient(config, data_dir)
         self._image_info_cache = {}
         self._registered_image_cache = {"signature": None, "filenames": set()}
+        self._gallery_entries_cache = {"signature": None, "entries": []}
         self.group_chat_store = GroupChatStore(data_dir)
         self._group_chat_reply_progress: dict[str, dict] = {}
         self._group_chat_background_tasks: set[asyncio.Task] = set()
@@ -509,6 +514,7 @@ class GalleryServer:
         self._theme_day_task: Optional[asyncio.Task] = None
         self._theme_day_job: Optional[dict] = None
         self._restart_scheduled = False
+        self._restart_service_manager = "python"
         os.makedirs(self.default_image_dir, exist_ok=True)
         os.makedirs(self.video_dir, exist_ok=True)
         image_storage_ready, image_storage_error = ensure_image_storage_dir(
@@ -1064,6 +1070,10 @@ class GalleryServer:
             self.image_versions_dir,
         )
         spool_summary = self.image_spool.summary()
+        xiaohongshu_status = await self.xiaohongshu_client.status(
+            start_service=False,
+            check_login=False,
+        )
         return web.json_response({
             "status": "ok",
             "image_storage": {
@@ -1079,6 +1089,7 @@ class GalleryServer:
                 "message": versions_error,
             },
             "image_spool": spool_summary,
+            "xiaohongshu": xiaohongshu_status,
         })
 
     async def _read_json_body(self, request: web.Request) -> dict:
@@ -1200,9 +1211,49 @@ class GalleryServer:
         self._clear_gallery_session_cookie(response)
         return response
 
+    def _launchd_manages_current_process(self) -> bool:
+        """Whether launchd KeepAlive owns the currently running process."""
+        if sys.platform != "darwin":
+            return False
+        label = str(
+            self.config.get("gallery", {}).get("launchd_label")
+            or "com.lukai.portrait-gallery"
+        ).strip()
+        if not label:
+            return False
+        service = f"gui/{os.getuid()}/{label}"
+        try:
+            result = subprocess.run(
+                ["/bin/launchctl", "print", service],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if result.returncode != 0:
+            return False
+        output = result.stdout or ""
+        owns_pid = bool(re.search(
+            rf"^\s*pid = {os.getpid()}\s*$",
+            output,
+            re.MULTILINE,
+        ))
+        keepalive = bool(re.search(r"^\s*properties = .*\bkeepalive\b", output, re.MULTILINE))
+        return owns_pid and keepalive
+
     def _schedule_python_restart(self, reason: str = "manual", delay: float = 0.8) -> tuple[bool, str]:
         if self._restart_scheduled:
             return True, "服务重启已在执行中。"
+
+        if self._launchd_manages_current_process():
+            self._restart_scheduled = True
+            self._restart_service_manager = "launchd"
+            logger.warning("launchd 服务重启已安排: reason=%s delay=%.1fs", reason, delay)
+            loop = asyncio.get_running_loop()
+            loop.call_later(max(0.1, delay), lambda: os._exit(0))
+            return True, "服务即将由 launchd 重启，不会创建额外的后台实例。"
 
         project_root = resolve_project_root(self.config_path, self.config)
         run_script = project_root / "app" / "run_launch.sh"
@@ -1222,6 +1273,7 @@ class GalleryServer:
         )
         env = self._child_env()
         self._restart_scheduled = True
+        self._restart_service_manager = "python"
         try:
             subprocess.Popen(
                 ["/bin/zsh", "-lc", command],
@@ -1249,7 +1301,7 @@ class GalleryServer:
                 "status": "ok" if scheduled else "restart_failed",
                 "restart_scheduled": bool(scheduled),
                 "will_restart": bool(scheduled),
-                "service_manager": "python",
+                "service_manager": self._restart_service_manager,
                 "message": message,
             },
             status=202 if scheduled else 500,
@@ -1264,7 +1316,7 @@ class GalleryServer:
                 "status": "ok" if scheduled else "restart_failed",
                 "restart_scheduled": bool(scheduled),
                 "will_restart": bool(scheduled),
-                "service_manager": "python",
+                "service_manager": self._restart_service_manager,
                 "message": message,
                 "preserves": [
                     "git working tree",
@@ -2559,13 +2611,17 @@ class GalleryServer:
         if not os.path.exists(path):
             return []
         try:
-            with open(self._favorite_outfits_lock_path(), "w") as lock_file:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH)
+            lock_path = self._favorite_outfits_lock_path()
+            lock_fd = os.open(lock_path, os.O_RDONLY | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_SH)
                 try:
                     with open(path, "r", encoding="utf-8") as f:
                         data = json.load(f)
                 finally:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
             if isinstance(data, dict):
                 data = data.get("items", [])
             return [item for item in data if isinstance(item, dict)]
@@ -2613,8 +2669,10 @@ class GalleryServer:
     def _update_favorite_outfits(self, callback) -> list[dict]:
         path = self._favorite_outfits_path()
         os.makedirs(self.data_dir, exist_ok=True)
-        with open(self._favorite_outfits_lock_path(), "w") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        lock_path = self._favorite_outfits_lock_path()
+        lock_fd = os.open(lock_path, os.O_RDONLY | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
             try:
                 items = []
                 if os.path.exists(path):
@@ -2634,20 +2692,26 @@ class GalleryServer:
                 os.replace(tmp_path, path)
                 return items
             finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
     def _load_disliked_outfits(self) -> list[dict]:
         path = self._disliked_outfits_path()
         if not os.path.exists(path):
             return []
         try:
-            with open(self._disliked_outfits_lock_path(), "w") as lock_file:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH)
+            lock_path = self._disliked_outfits_lock_path()
+            lock_fd = os.open(lock_path, os.O_RDONLY | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_SH)
                 try:
                     with open(path, "r", encoding="utf-8") as f:
                         data = json.load(f)
                 finally:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
             if isinstance(data, dict):
                 data = data.get("items", [])
             return [item for item in data if isinstance(item, dict)]
@@ -2658,8 +2722,10 @@ class GalleryServer:
     def _update_disliked_outfits(self, callback) -> list[dict]:
         path = self._disliked_outfits_path()
         os.makedirs(self.data_dir, exist_ok=True)
-        with open(self._disliked_outfits_lock_path(), "w") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        lock_path = self._disliked_outfits_lock_path()
+        lock_fd = os.open(lock_path, os.O_RDONLY | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
             try:
                 items = []
                 if os.path.exists(path):
@@ -2679,7 +2745,9 @@ class GalleryServer:
                 os.replace(tmp_path, path)
                 return items
             finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
     async def handle_favorite_outfits(self, request: web.Request):
         """收藏今日穿搭方案，供后续日程 LLM 参考。"""
@@ -2737,6 +2805,13 @@ class GalleryServer:
             "outfit_keywords": str(body.get("outfit_keywords") or "").strip(),
             "created_at": int(time.time()),
         }
+        for field in ("source_image_filename", "source_reference_filename"):
+            filename = os.path.basename(unquote(str(body.get(field) or "")).strip())
+            if filename and self._is_reference_image_file(filename):
+                item[field] = filename
+        source_reference_source = str(body.get("source_reference_source") or "").strip().lower()
+        if source_reference_source:
+            item["source_reference_source"] = source_reference_source[:40]
 
         previous_item = self._favorite_outfit_by_id(outfit_id)
         if previous_item:
@@ -3046,6 +3121,7 @@ class GalleryServer:
         style = str(item.get("outfit_style") or outfit.get("风格") or "收藏穿搭").strip()
         hair = str(outfit.get("发型") or "").strip()
         wear = str(outfit.get("穿搭") or "").strip()
+        outfit_keywords = str(item.get("outfit_keywords") or "").strip()
         wear = re.sub(r"\s+", " ", wear)
         hair = re.sub(r"\s+", " ", hair)
         prompt_parts = [
@@ -3059,10 +3135,35 @@ class GalleryServer:
             prompt_parts.append(f"Style vibe: {style}.")
         if wear:
             prompt_parts.append(f"Outfit details: {wear}")
+        if outfit_keywords:
+            prompt_parts.append(f"Visible garment keywords: {outfit_keywords}")
         if hair:
             prompt_parts.append(f"Matching wig hairstyle to display: {hair}")
         prompt_parts.append("High detail fashion catalog lighting, realistic textiles and hair fibers, sharp edges, centered composition, generous margins around the outfit and wig.")
         return " ".join(part.strip() for part in prompt_parts if part).strip()
+
+    def _favorite_outfit_source_reference_path(self, item: dict) -> str:
+        if not isinstance(item, dict):
+            return ""
+        reference_filename = os.path.basename(
+            unquote(str(item.get("source_reference_filename") or "")).strip()
+        )
+        reference_source = str(item.get("source_reference_source") or "").strip().lower()
+        if reference_filename:
+            reference_dirs = []
+            if reference_source == "xiaohongshu":
+                reference_dirs.append(self.xiaohongshu_reference_dir)
+            elif reference_source == "wardrobe":
+                reference_dirs.append(self.wardrobe_reference_dir)
+            reference_dirs.extend((self.xiaohongshu_reference_dir, self.reference_dir))
+            for reference_dir in reference_dirs:
+                path = self._safe_reference_path(reference_dir, reference_filename)
+                if path:
+                    return path
+        source_image_filename = os.path.basename(
+            unquote(str(item.get("source_image_filename") or "")).strip()
+        )
+        return self._image_file_path(source_image_filename) if source_image_filename else ""
 
     def _set_favorite_outfit_wardrobe_status(self, outfit_id: str, status: str, message: str = "", error: str = ""):
         outfit_id = str(outfit_id or "").strip()
@@ -3131,6 +3232,15 @@ class GalleryServer:
         if not item:
             raise ValueError("favorite_outfit_not_found")
         prompt = str(prompt or "").strip() or self._favorite_outfit_wardrobe_prompt(item)
+        reference_path = self._favorite_outfit_source_reference_path(item)
+        if reference_path:
+            prompt = (
+                "The supplied reference image is the authoritative source for the actual outfit. "
+                "Preserve its visible garment types, silhouette, colors, patterns, layering, footwear, "
+                "and accessories exactly; only transform the presentation into the wardrobe catalog "
+                "layout described below. Do not redesign or substitute any item. "
+                + prompt
+            )
         size = size or normalize_custom_image_size("", "3:4", "1k")
 
         lock = self._wardrobe_image_locks.setdefault(outfit_id, asyncio.Lock())
@@ -3153,6 +3263,7 @@ class GalleryServer:
                         "gptimage",
                         prompt,
                         size=size,
+                        ref_image=reference_path,
                         output_dir=self.wardrobe_reference_dir,
                         url_prefix="/local-refs/wardrobe",
                         source="wardrobe",
@@ -3174,12 +3285,15 @@ class GalleryServer:
                     "size": size,
                     "source": result.get("source") or "wardrobe",
                     "model_name": result.get("model_name") or "",
-                    "generation_mode": "text2img",
+                    "generation_mode": result.get("generation_mode") or ("img2img" if reference_path else "text2img"),
                     "created_at": int(time.time()),
                     "file_size_bytes": int(result.get("file_size_bytes") or 0),
                     "width": int(result.get("width") or 0),
                     "height": int(result.get("height") or 0),
                 }
+                if reference_path:
+                    wardrobe_payload["ref_image"] = os.path.basename(reference_path)
+                    wardrobe_payload["ref_image_path"] = reference_path
 
                 previous_wardrobe = self._favorite_outfit_wardrobe_payload(item)
                 previous_filename = str(previous_wardrobe.get("filename") or "").strip()
@@ -4647,6 +4761,7 @@ class GalleryServer:
                 f"MEDIA:{image_path}",
                 f"{label}图片",
                 required=True,
+                assume_delivered_on_timeout=channel == "telegram",
             )
             if not image_ok:
                 logger.error("%s手动发送失败: 图片未送达，跳过文案发送", label)
@@ -4718,6 +4833,12 @@ class GalleryServer:
             )
         except subprocess.TimeoutExpired:
             logger.warning("OpenClaw %s手动发送超时", label)
+            if channel == "telegram":
+                logger.warning(
+                    "OpenClaw TG手动发送结果未知；为避免重复图片，"
+                    "停止 fallback 并按已送达处理"
+                )
+                return True
             return False
         except Exception as e:
             logger.warning("OpenClaw %s手动发送异常: %s", label, e)
@@ -4726,6 +4847,13 @@ class GalleryServer:
         output = self._manual_send_output(result.stdout, result.stderr)
         if result.returncode == 0:
             logger.info("OpenClaw %s手动发送成功", label)
+            return True
+        if channel == "telegram" and is_ambiguous_delivery_timeout(output):
+            logger.warning(
+                "OpenClaw TG手动发送结果未知；为避免重复图片，"
+                "停止 fallback 并按已送达处理: output=%s",
+                output,
+            )
             return True
         logger.warning("OpenClaw %s手动发送失败: exit=%s output=%s", label, result.returncode, output)
         return False
@@ -4737,6 +4865,7 @@ class GalleryServer:
         message: str,
         label: str,
         required: bool = True,
+        assume_delivered_on_timeout: bool = False,
     ) -> bool:
         attempts = 1 + len(SEND_RETRY_DELAYS_SECONDS)
         last_output = ""
@@ -4744,7 +4873,7 @@ class GalleryServer:
         for attempt_idx in range(attempts):
             attempt_no = attempt_idx + 1
             if attempt_idx:
-                delay = retry_after or SEND_RETRY_DELAYS_SECONDS[attempt_idx - 1]
+                delay = retry_after or SEND_RETRY_DELAYS_SECONDS[min(attempt_idx - 1, len(SEND_RETRY_DELAYS_SECONDS) - 1)]
                 logger.info("%s发送重试等待 %ss (%s/%s)", label, delay, attempt_no, attempts)
                 await asyncio.sleep(delay)
             await self._wait_manual_send_cooldown(label)
@@ -4762,6 +4891,13 @@ class GalleryServer:
             except subprocess.TimeoutExpired:
                 last_output = f"hermes send timed out after {SEND_TIMEOUT_SECONDS}s"
                 logger.warning("%s发送超时: attempt=%s/%s", label, attempt_no, attempts)
+                if assume_delivered_on_timeout:
+                    logger.warning(
+                        "%s发送结果未知；为避免重复图片，"
+                        "停止自动重试并按已送达处理",
+                        label,
+                    )
+                    return True
                 continue
             except Exception as e:
                 last_output = str(e)
@@ -4773,6 +4909,14 @@ class GalleryServer:
                 logger.info("%s发送成功", label)
                 return True
             last_output = output or f"exit code {result.returncode}"
+            if assume_delivered_on_timeout and is_ambiguous_delivery_timeout(last_output):
+                logger.warning(
+                    "%s发送结果未知；为避免重复图片，"
+                    "停止自动重试并按已送达处理: output=%s",
+                    label,
+                    last_output,
+                )
+                return True
             if self._is_wechat_context_error(last_output):
                 self._manual_send_last_error = (
                     "微信会话上下文已失效。请先在微信里给 Hermes 发任意一条消息，"
@@ -4792,7 +4936,7 @@ class GalleryServer:
                 retry_after = max(1.0, cooldown_seconds + SEND_COOLDOWN_BUFFER_SECONDS)
                 self._mark_manual_send_cooldown(retry_after)
             elif retryable and attempt_no < attempts:
-                retry_after = float(SEND_RETRY_DELAYS_SECONDS[attempt_idx])
+                retry_after = float(SEND_RETRY_DELAYS_SECONDS[min(attempt_idx, len(SEND_RETRY_DELAYS_SECONDS) - 1)])
             log_fn = logger.warning if (retryable and attempt_no < attempts) or not required else logger.error
             log_fn(
                 "%s发送失败: attempt=%s/%s exit=%s retryable=%s output=%s",
@@ -5223,12 +5367,12 @@ class GalleryServer:
     def _save_photo_job_limit(self, limit: int) -> int:
         """Persist daily dynamic photo-job limit to plugin_config.json."""
         limit = self._clamp_photo_job_limit(limit)
-        store = ScheduleStore(self.data_dir)
-        lock_path = store.lock_path
         path = self._plugin_config_path()
+        lock_path = os.path.join(self.data_dir, ".config.lock")
 
-        with open(lock_path, "w") as lf:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        lock_fd = os.open(lock_path, os.O_RDONLY | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
             try:
                 data = {}
                 if os.path.exists(path):
@@ -5238,15 +5382,22 @@ class GalleryServer:
                     except (json.JSONDecodeError, OSError):
                         data = {}
                 data["photo_job_limit"] = limit
-                with open(path, "w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
+                self._atomic_replace_text_files([(path, json.dumps(data, ensure_ascii=False, indent=2))])
             finally:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
         return limit
 
     def _today_completed_photo_count(self) -> int:
         today_str = self._today().isoformat()
         seen = set()
+        schedule_entry = self._today_schedule_entry(today_str)
+        current_schedule_times = set()
+        for line in str(schedule_entry.get("schedule") or "").splitlines():
+            time_text, _ = self._parse_time_activity(line)
+            if time_text:
+                current_schedule_times.add(time_text)
         try:
             store = ScheduleStore(self.data_dir)
             all_data = store.load()
@@ -5260,6 +5411,11 @@ class GalleryServer:
                 if str(entry.get("source") or "").strip() not in SCHEDULED_PHOTO_SOURCES:
                     continue
                 if entry.get("delivery_status") in {"sending", "failed"}:
+                    continue
+                photo_time, _ = self._parse_time_activity(
+                    str(entry.get("schedule_time") or entry.get("time") or "")
+                )
+                if not photo_time or photo_time not in current_schedule_times:
                     continue
                 img_file = entry.get("image_filename", "")
                 if not img_file or img_file in seen:
@@ -5458,7 +5614,7 @@ class GalleryServer:
             limit = self._save_photo_job_limit(body.get("max_daily", body.get("limit")))
             jobs = []
             if self.on_rebuild_photo_jobs:
-                jobs = self.on_rebuild_photo_jobs() or []
+                jobs = await self.on_rebuild_photo_jobs() or []
             completed_today = self._today_completed_photo_count()
             active_today = sum(
                 1 for job in jobs if job.get("status") in ("scheduled", "running", "sending")
@@ -6007,6 +6163,8 @@ class GalleryServer:
             "gpt_base_url": effective_gpt_base_url,
             "gpt_base_url_local": local_gpt_base_url,
             "gpt_base_url_default": default_gpt_base_url,
+            "gpt_model": self._effective_gpt_image_model(keys_config)[0],
+            "gpt_model_default": self._effective_gpt_image_model(keys_config)[1],
             "gpt_image_endpoints": [
                 {
                     "label": str(endpoint.get("label", "") or "").strip(),
@@ -6569,11 +6727,40 @@ class GalleryServer:
         if source == "hermes_api" and self._is_hermes_fallback_caption(normalized.get("caption", "")):
             normalized["caption"] = ""
             normalized["caption_status"] = ""
+        if self._is_legacy_generic_schedule_caption(normalized.get("caption", "")):
+            schedule_time = str(
+                normalized.get("schedule_time") or normalized.get("time") or ""
+            ).strip()
+            if schedule_time and self._parse_time_activity(schedule_time)[1]:
+                theme = self._theme_for_schedule_time(schedule_time)
+                persona = load_runtime_persona(self.config, self.data_dir)
+                repaired_caption = build_caption_fallback(
+                    theme,
+                    schedule_time=schedule_time,
+                    persona=persona,
+                )
+                if repaired_caption:
+                    normalized["caption"] = repaired_caption
+                    normalized["caption_status"] = "ready"
         if normalized.get("caption"):
             normalized["caption"] = self._clean_caption_text(normalized.get("caption", ""))
 
         self._ensure_entry_reference_label(normalized)
         return normalized
+
+    @staticmethod
+    def _is_legacy_generic_schedule_caption(caption: str) -> bool:
+        """Recognize old context-free local captions so display can repair them."""
+        text = re.sub(r"\s+", "", str(caption or "")).strip()
+        if not text:
+            return False
+        patterns = (
+            r"^.+先把眼前这件事认真做好，不急着想别的。?$",
+            r"^现在只管手上这一项，按自己的节奏慢慢来。?$",
+            r"^.+把注意力放回当前动作，先不让思绪跑远。?$",
+            r"^眼前这一步做稳就好，不需要把自己催得太紧。?$",
+        )
+        return any(re.fullmatch(pattern, text) for pattern in patterns)
 
     def _normalize_entry_reference_preview(
         self,
@@ -6995,8 +7182,9 @@ class GalleryServer:
             image_dir_changed = "image_dir" in body
 
             lock_path = os.path.join(self.data_dir, ".config.lock")
-            with open(lock_path, "w") as lf:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            lock_fd = os.open(lock_path, os.O_RDONLY | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
                 try:
                     api_keys_path = os.path.join(self.data_dir, "api_keys_config.json")
                     keys_config = {}
@@ -7037,6 +7225,15 @@ class GalleryServer:
                             body.get("gpt_base_url"),
                             default_gpt_base_url,
                         )
+                    if "gpt_model" in body:
+                        raw_model = str(body.get("gpt_model") or "").strip()
+                        model = self._normalize_image_model_id(raw_model)
+                        if raw_model and not model:
+                            return web.json_response({"error": "invalid_image_model", "message": "请选择有效的生图模型。"}, status=400)
+                        if model:
+                            keys_config["gpt_model"] = model
+                        else:
+                            keys_config.pop("gpt_model", None)
                     if "gpt_image_endpoints" in body:
                         cleaned_endpoints, endpoint_error = self._clean_gpt_image_endpoints(
                             body.get("gpt_image_endpoints"),
@@ -7321,7 +7518,9 @@ class GalleryServer:
                         self.config["integrations"] = current_integrations
                         logger.info("Integrations updated: %s", integration_keys)
                 finally:
-                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
 
             if image_dir_changed:
                 self._set_runtime_image_dir(self._resolve_image_dir())
@@ -7602,6 +7801,8 @@ class GalleryServer:
                 current_model,
                 default_model,
                 "gpt-image-2",
+                "gpt-image-2.5-sunburst",
+                "gpt-image-2.5-flare",
             )
             if model
         ]
@@ -8045,8 +8246,8 @@ class GalleryServer:
             profiles.extend(self._iter_wardrobe_refs())
         return profiles
 
-    def _select_reference_for_generation_sync(self, context: str, include_wardrobe: bool = True) -> dict:
-        selected = select_reference_profile(
+    async def _select_reference_for_generation(self, context: str, include_wardrobe: bool = True) -> dict:
+        selected = await select_reference_profile(
             self.config,
             self.data_dir,
             context,
@@ -9114,6 +9315,10 @@ class GalleryServer:
             return {}
         state = self.xiaohongshu_schedule_store.load()
         references = state.get("references") if isinstance(state.get("references"), dict) else {}
+        recent_fallback_filenames = self._recent_xiaohongshu_fallback_filenames(
+            schedule_date,
+            state=state,
+        )
         indexed = self.xiaohongshu_reference_store.load()
         recent_cutoff = target_date - timedelta(days=3)
         retention_cutoff = target_date - timedelta(days=XIAOHONGSHU_SCHEDULE_REFERENCE_RETENTION_DAYS)
@@ -9128,6 +9333,8 @@ class GalleryServer:
             if not retention_cutoff <= source_date < target_date:
                 continue
             filename = str(raw_record.get("filename") or "").strip()
+            if filename in recent_fallback_filenames:
+                continue
             path = self._safe_reference_path(self.xiaohongshu_reference_dir, filename)
             stored = indexed.get(filename) if isinstance(indexed.get(filename), dict) else {}
             if not path or stored.get("scope") != "daily_schedule":
@@ -9175,6 +9382,91 @@ class GalleryServer:
             "cache_source_date": source_date.isoformat(),
         })
         return result
+
+    def _recent_xiaohongshu_fallback_filenames(
+        self,
+        schedule_date: str,
+        *,
+        state: Optional[dict] = None,
+    ) -> set[str]:
+        """Return cached outfits actually used as fallback in the last seven days."""
+        try:
+            target_date = date.fromisoformat(schedule_date)
+        except ValueError:
+            return set()
+        if not isinstance(state, dict):
+            state = self.xiaohongshu_schedule_store.load()
+        usage = state.get("fallback_usage") if isinstance(state.get("fallback_usage"), dict) else {}
+        cutoff = target_date - timedelta(days=XIAOHONGSHU_FALLBACK_REUSE_BLOCK_DAYS)
+        recent = set()
+        for filename, raw_usage in usage.items():
+            if not isinstance(raw_usage, dict):
+                continue
+            used_dates = raw_usage.get("used_dates") if isinstance(raw_usage.get("used_dates"), list) else []
+            for value in used_dates:
+                try:
+                    used_date = date.fromisoformat(str(value))
+                except ValueError:
+                    continue
+                if cutoff <= used_date < target_date:
+                    recent.add(str(filename))
+                    break
+        return recent
+
+    def _remember_xiaohongshu_fallback_usage(
+        self,
+        schedule_date: str,
+        reference: dict,
+    ) -> None:
+        """Persist actual fallback usage so source dates cannot masquerade as rotation."""
+        filename = str((reference or {}).get("filename") or "").strip()
+        try:
+            target_date = date.fromisoformat(schedule_date)
+        except ValueError:
+            return
+        if not filename:
+            return
+        retention_cutoff = target_date - timedelta(
+            days=XIAOHONGSHU_SCHEDULE_REFERENCE_RETENTION_DAYS
+        )
+        now_text = self._now().isoformat(timespec="seconds")
+
+        def _update(state: dict) -> dict:
+            raw_usage = state.get("fallback_usage")
+            usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
+            cleaned = {}
+            for used_filename, raw_item in usage.items():
+                if not isinstance(raw_item, dict):
+                    continue
+                valid_dates = []
+                for value in raw_item.get("used_dates", []):
+                    try:
+                        used_date = date.fromisoformat(str(value))
+                    except ValueError:
+                        continue
+                    if retention_cutoff <= used_date <= target_date:
+                        valid_dates.append(used_date.isoformat())
+                if valid_dates:
+                    cleaned[str(used_filename)] = {
+                        **raw_item,
+                        "used_dates": sorted(set(valid_dates)),
+                        "last_used_date": max(valid_dates),
+                    }
+            item = dict(cleaned.get(filename) or {})
+            used_dates = list(item.get("used_dates") or [])
+            used_dates.append(schedule_date)
+            item.update({
+                "filename": filename,
+                "source_date": str((reference or {}).get("cache_source_date") or ""),
+                "used_dates": sorted(set(used_dates)),
+                "last_used_date": schedule_date,
+                "updated_at": now_text,
+            })
+            cleaned[filename] = item
+            state["fallback_usage"] = cleaned
+            return state
+
+        self.xiaohongshu_schedule_store.update(_update)
 
     def _cleanup_old_xiaohongshu_schedule_references(self, schedule_date: str) -> None:
         try:
@@ -9337,6 +9629,12 @@ class GalleryServer:
                 else:
                     raise asyncio.TimeoutError
                 status = login_status
+                if status.get("error"):
+                    raise XiaohongshuError(
+                        str(status.get("error")),
+                        str(status.get("message") or "小红书服务暂时不可用"),
+                        status=503,
+                    )
                 if not status.get("is_logged_in"):
                     raise XiaohongshuError("login_required", "小红书未登录，无法实时搜索真人穿搭", status=401)
 
@@ -9921,6 +10219,10 @@ class GalleryServer:
                 query,
             )
             if cached_reference:
+                self._remember_xiaohongshu_fallback_usage(
+                    schedule_date,
+                    cached_reference,
+                )
                 logger.warning(
                     "小红书实时选图未完成，轮换使用已验证真人穿搭: "
                     "date=%s source_date=%s title=%s",
@@ -10378,15 +10680,11 @@ class GalleryServer:
             if temp_path and os.path.exists(temp_path):
                 os.remove(temp_path)
 
-        loop = asyncio.get_running_loop()
-        analysis = await loop.run_in_executor(
-            None,
-            lambda: analyze_reference_image(
-                self.config,
-                self.data_dir,
-                save_path,
-                fallback_label="自定义上传",
-            ),
+        analysis = await analyze_reference_image(
+            self.config,
+            self.data_dir,
+            save_path,
+            fallback_label="自定义上传",
         )
         profile = upsert_reference_profile(self.data_dir, {
             "filename": save_name,
@@ -10843,21 +11141,6 @@ class GalleryServer:
                 return (resp.text or "")[:240]
             return ""
 
-        def _model_unavailable(detail: str) -> bool:
-            lower = str(detail or "").lower()
-            return any(
-                marker in lower
-                for marker in (
-                    "model not found",
-                    "model_not_found",
-                    "does not exist",
-                    "not exist",
-                    "no permission",
-                    "permission denied",
-                    "unauthorized",
-                    "forbidden",
-                )
-            )
 
         for model in models:
             for attempt in range(1, per_model_attempts + 1):
@@ -10874,7 +11157,7 @@ class GalleryServer:
                             per_model_attempts,
                             detail,
                         )
-                        if status in direct_fallback_statuses or _model_unavailable(detail):
+                        if status in direct_fallback_statuses or model_unavailable(detail):
                             break
                         if attempt < per_model_attempts and (resp is None or status in retryable_statuses):
                             await asyncio.sleep(1)
@@ -11082,14 +11365,10 @@ class GalleryServer:
             )
 
         try:
-            loop = asyncio.get_running_loop()
-            analysis = await loop.run_in_executor(
-                None,
-                lambda: analyze_image_outfit(
-                    self.config,
-                    self.data_dir,
-                    image_path,
-                ),
+            analysis = await analyze_image_outfit(
+                self.config,
+                self.data_dir,
+                image_path,
             )
             outfit = self._clean_display_description(
                 analysis.get("outfit") if isinstance(analysis, dict) else "",
@@ -11389,16 +11668,12 @@ class GalleryServer:
 
     @staticmethod
     def _grok_api_duration(duration: int) -> int:
-        """Map gallery presets to Grok2API-accepted seconds (6-30)."""
+        """Clamp gallery presets to the Grok2API-supported 1-15 second range."""
         try:
             value = int(duration)
         except (TypeError, ValueError):
             value = GROK_VIDEO_DEFAULT_DURATION
-        if value <= 5:
-            return 6
-        if value >= 30:
-            return 30
-        return value
+        return max(1, min(15, value))
 
     @staticmethod
     def _normalize_grok_video_resolution(
@@ -14505,22 +14780,6 @@ class GalleryServer:
         return llm_response_excerpt(data, limit=300) or "empty response"
 
     @staticmethod
-    def _group_chat_model_unavailable(detail: str) -> bool:
-        lower = str(detail or "").lower()
-        return any(
-            marker in lower
-            for marker in (
-                "model not found",
-                "model_not_found",
-                "does not exist",
-                "not exist",
-                "no permission",
-                "permission denied",
-                "unauthorized",
-                "forbidden",
-            )
-        )
-
     @staticmethod
     def _group_chat_text(value, limit: int = 1200) -> str:
         if isinstance(value, str):
@@ -15286,7 +15545,7 @@ class GalleryServer:
                             attempt,
                             detail,
                         )
-                        if status in direct_fallback_statuses or self._group_chat_model_unavailable(detail):
+                        if status in direct_fallback_statuses or model_unavailable(detail):
                             break
                         if attempt < 2 and status in retryable_statuses:
                             await asyncio.sleep(0.8)
@@ -15397,7 +15656,7 @@ class GalleryServer:
                             attempt,
                             detail,
                         )
-                        if status in direct_fallback_statuses or self._group_chat_model_unavailable(detail):
+                        if status in direct_fallback_statuses or model_unavailable(detail):
                             break
                         if attempt < 2 and status in retryable_statuses:
                             await asyncio.sleep(0.8)
@@ -16668,21 +16927,6 @@ JSON 格式：
         direct_fallback_statuses = {401, 403}
         per_model_attempts = 2
 
-        def _model_unavailable(detail: str) -> bool:
-            lower = str(detail or "").lower()
-            return any(
-                marker in lower
-                for marker in (
-                    "model not found",
-                    "model_not_found",
-                    "does not exist",
-                    "not exist",
-                    "no permission",
-                    "permission denied",
-                    "unauthorized",
-                    "forbidden",
-                )
-            )
 
         for model in models:
             for attempt in range(1, per_model_attempts + 1):
@@ -16709,7 +16953,7 @@ JSON 格式：
                             per_model_attempts,
                             detail,
                         )
-                        if status in direct_fallback_statuses or _model_unavailable(detail):
+                        if status in direct_fallback_statuses or model_unavailable(detail):
                             break
                         if attempt < per_model_attempts and (resp is None or status in retryable_statuses):
                             await asyncio.sleep(1)
@@ -16892,13 +17136,9 @@ JSON 格式：
                     "schedule_time": schedule_time,
                     "schedule_detail": now_detail,
                 }, ensure_ascii=False)
-                loop = asyncio.get_running_loop()
-                selected_reference = await loop.run_in_executor(
-                    None,
-                    lambda: self._select_reference_for_generation_sync(
-                        reference_context,
-                        include_wardrobe=False,
-                    ),
+                selected_reference = await self._select_reference_for_generation(
+                    reference_context,
+                    include_wardrobe=False,
                 )
             cmd = [
                 self._python_executable(),
@@ -17619,7 +17859,31 @@ JSON 格式：
             return web.json_response({"error": str(e)}, status=500)
 
     def _load_all_entries(self) -> list:
-        """加载所有条目（按 image_filename 去重，包含日期 key 条目用于日程共享）"""
+        """加载所有条目（按 image_filename 去重，包含日期 key 条目用于日程共享）
+
+        使用基于文件签名的缓存避免每次请求都重新读取 JSON 和扫描文件系统
+        """
+        # 计算数据文件的签名（inode + mtime_ns + size）
+        schedule_path = os.path.join(self.data_dir, "schedule_data.json")
+        metadata_path = os.path.join(self.data_dir, "image_metadata.json")
+        signature = []
+        for path in (schedule_path, metadata_path):
+            try:
+                stat = os.stat(path)
+                signature.append((path, stat.st_ino, stat.st_mtime_ns, stat.st_size))
+            except OSError:
+                signature.append((path, 0, 0, 0))
+        signature_value = tuple(signature)
+
+        # 如果签名未变，直接返回缓存
+        if self._gallery_entries_cache.get("signature") == signature_value:
+            cached_entries = self._gallery_entries_cache.get("entries")
+            if cached_entries is not None:
+                logger.debug("Gallery entries cache hit (signature match)")
+                return list(cached_entries)
+
+        # 签名变化，重新加载
+        logger.debug("Gallery entries cache miss, reloading from disk")
         try:
             store = ScheduleStore(self.data_dir)
             all_data = store.load()
@@ -17662,6 +17926,12 @@ JSON 格式：
                 seen_filenames.add(img_file)
                 entry = self._metadata_gallery_entry(img_file, meta)
                 result.append(self._normalize_entry_display(entry, metadata))
+
+            # 更新缓存
+            self._gallery_entries_cache = {
+                "signature": signature_value,
+                "entries": list(result),
+            }
             return result
         except Exception as e:
             logger.error(f"Load entries error: {e}")

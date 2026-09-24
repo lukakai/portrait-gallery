@@ -30,6 +30,18 @@ class GalleryCardActionUiTest(unittest.TestCase):
                 self.assertIn(f'title="{label}"', renderer)
         self.assertIn("button.setAttribute('title', isFavorite ? '取消收藏' : '收藏');", self.html)
 
+    def test_wardrobe_favorite_prefers_complete_repeated_fields_and_keeps_source(self):
+        start = self.html.index("function pickLabeledWardrobeValue")
+        end = self.html.index("function sameWardrobeOutfitValue", start)
+        wardrobe_payload = self.html[start:end]
+
+        self.assertIn('"gi"', wardrobe_payload)
+        self.assertIn("while ((match = re.exec(text)) !== null)", wardrobe_payload)
+        self.assertIn("candidate.length >= best.length", wardrobe_payload)
+        self.assertIn("source_image_filename:", wardrobe_payload)
+        self.assertIn("source_reference_filename:", wardrobe_payload)
+        self.assertIn("source_reference_source:", wardrobe_payload)
+
 
 if __name__ == "__main__":
     unittest.main()

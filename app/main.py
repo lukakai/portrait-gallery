@@ -26,6 +26,7 @@ from apscheduler.events import EVENT_JOB_MISSED
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from data import DailyEntry
+from delivery import is_ambiguous_delivery_timeout
 from scheduler import DailyScheduler
 from image_gen import ImageGenerator
 from image_spool import ImageSpool
@@ -496,14 +497,31 @@ class PortraitGalleryApp:
         self._tomorrow_schedule_refresh_task_date = ""
         self._schedule_refresh_preserve_theme_day = False
         self._custom_caption_tasks: set[asyncio.Task] = set()
+        self._background_tasks: set[asyncio.Task] = set()
         self._image_spool_sync_task: Optional[asyncio.Task] = None
         self.web_server.app.on_cleanup.append(self._cleanup_custom_caption_tasks)
+        self.web_server.app.on_cleanup.append(self._cleanup_background_tasks)
         self.web_server.app.on_cleanup.append(self._cleanup_image_spool_sync)
         try:
             self.image_spool.recover_orphans()
         except Exception as exc:
             logger.warning("启动时扫描本地暂存原图失败，后台将重试: %s", exc)
         self._recover_orphaned_generated_photos()
+
+    def _track_background_task(self, task: asyncio.Task, task_name: str = "") -> None:
+        """Keep a reference to background tasks and log exceptions on completion."""
+        self._background_tasks.add(task)
+        def _done_callback(t: asyncio.Task):
+            self._background_tasks.discard(t)
+            if t.cancelled():
+                return
+            try:
+                exc = t.exception()
+                if exc:
+                    logger.error(f"Background task {task_name or '<unnamed>'} failed: {exc}", exc_info=exc)
+            except asyncio.CancelledError:
+                pass
+        task.add_done_callback(_done_callback)
 
     def _now(self) -> datetime:
         return datetime.now(configured_timezone(getattr(self, "config", {})))
@@ -529,13 +547,9 @@ class PortraitGalleryApp:
         if include_wardrobe is None:
             include_wardrobe = not self._schedule_reference_source(source)
         text = json.dumps(context, ensure_ascii=False, default=str)
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None,
-            lambda: self.web_server._select_reference_for_generation_sync(
-                text,
-                include_wardrobe=include_wardrobe,
-            ),
+        return await self.web_server._select_reference_for_generation(
+            text,
+            include_wardrobe=include_wardrobe,
         )
 
     async def _xiaohongshu_schedule_generation_reference(
@@ -547,13 +561,31 @@ class PortraitGalleryApp:
         prepared_reference: Optional[dict] = None,
     ) -> tuple[dict, list[str]]:
         """Return ordered outfit/identity refs when daily XHS mode is ready."""
+        if (daily or {}).get("outfit_reference_disabled") is True:
+            return {}, []
         web_server = getattr(self, "web_server", None)
         ensure = getattr(web_server, "ensure_xiaohongshu_schedule_reference", None)
         identity_selector = getattr(web_server, "_preferred_xiaohongshu_identity_reference", None)
         if not inspect.iscoroutinefunction(ensure) or not callable(identity_selector):
             return {}, []
-        reference = dict(prepared_reference or {})
-        if not reference:
+        locked_filename = str((daily or {}).get("xiaohongshu_reference_filename") or "").strip()
+        reference = {}
+        if locked_filename:
+            prepared = dict(prepared_reference or {})
+            if str(prepared.get("filename") or "").strip() == locked_filename:
+                reference = prepared
+            else:
+                reference = self._locked_xiaohongshu_schedule_reference(daily)
+            if not reference:
+                logger.error(
+                    "日程绑定的小红书穿搭不可用，拒绝静默换图: date=%s filename=%s",
+                    schedule_date,
+                    locked_filename,
+                )
+                return {}, []
+        elif prepared_reference:
+            reference = dict(prepared_reference)
+        else:
             reference = await ensure(schedule_date, daily, force=force)
         outfit_path = str((reference or {}).get("path") or "").strip()
         identity_path = str(identity_selector("") or "").strip()
@@ -562,6 +594,77 @@ class PortraitGalleryApp:
                 logger.warning("小红书日程模式缺少脸部特写，回退原参考图")
             return {}, []
         return reference, [outfit_path, identity_path]
+
+    def _schedule_identity_reference(self) -> dict:
+        """Return the canonical face-only identity reference for scheduled photos."""
+        web_server = getattr(self, "web_server", None)
+        identity_selector = getattr(web_server, "_preferred_xiaohongshu_identity_reference", None)
+        if not callable(identity_selector):
+            return {}
+        identity_path = str(identity_selector("") or "").strip()
+        if not identity_path or not os.path.isfile(identity_path):
+            logger.error("定时生图缺少可用的人物身份参考图: %s", identity_path or "(empty)")
+            return {}
+        return {
+            "id": "schedule_identity_face",
+            "filename": os.path.basename(identity_path),
+            "url": "",
+            "label": "固定人物脸部参考",
+            "prompt": "",
+            "source": "identity",
+            "selection_mode": "schedule_identity",
+            "selection_reason": "scheduled photos always preserve the configured face identity",
+            "path": identity_path,
+        }
+
+    def _locked_xiaohongshu_schedule_reference(self, daily: dict) -> dict:
+        """Resolve the exact XHS outfit that was used to generate a saved schedule."""
+        web_server = getattr(self, "web_server", None)
+        filename = str((daily or {}).get("xiaohongshu_reference_filename") or "").strip()
+        expected_id = str((daily or {}).get("xiaohongshu_reference_id") or "").strip()
+        store = getattr(web_server, "xiaohongshu_reference_store", None)
+        safe_path = getattr(web_server, "_safe_reference_path", None)
+        reference_dir = str(getattr(web_server, "xiaohongshu_reference_dir", "") or "")
+        if not filename or not callable(getattr(store, "load", None)) or not callable(safe_path):
+            return {}
+        raw = store.load().get(filename)
+        if not isinstance(raw, dict):
+            return {}
+        actual_id = str(raw.get("id") or "").strip()
+        if expected_id and actual_id and expected_id != actual_id:
+            logger.error(
+                "日程绑定的小红书穿搭 ID 不匹配: expected=%s actual=%s filename=%s",
+                expected_id,
+                actual_id,
+                filename,
+            )
+            return {}
+        path = str(safe_path(reference_dir, filename) or "").strip()
+        if not path:
+            return {}
+        reference = dict(raw)
+        reference.update({
+            "path": path,
+            "url": f"/local-refs/xiaohongshu/{filename}",
+            "label": str((daily or {}).get("xiaohongshu_reference_label") or raw.get("label") or ""),
+            "selection_mode": "xiaohongshu_schedule",
+            "selection_reason": f"xiaohongshu_locked_schedule:{(daily or {}).get('date') or ''}",
+        })
+        return reference
+
+    @staticmethod
+    def _bind_xiaohongshu_schedule_reference(entry: DailyEntry, reference: dict) -> None:
+        """Persist the reference identity that authored a schedule's outfit fields."""
+        if not entry or not isinstance(reference, dict) or not reference.get("path"):
+            return
+        entry.xiaohongshu_reference_id = str(reference.get("id") or "").strip()
+        entry.xiaohongshu_reference_filename = str(reference.get("filename") or "").strip()
+        entry.xiaohongshu_reference_label = str(
+            reference.get("label") or reference.get("title") or ""
+        ).strip()
+        entry.xiaohongshu_reference_selection_source = str(
+            reference.get("selection_source") or ""
+        ).strip()
 
     async def _prepare_xiaohongshu_schedule_reference(
         self,
@@ -876,11 +979,6 @@ class PortraitGalleryApp:
             logger.error(f"保存生图失败记录失败: {e}")
 
     @staticmethod
-    def _minutes_to_hhmm(total_minutes: int) -> str:
-        total_minutes = max(0, min(23 * 60 + 59, int(total_minutes)))
-        return f"{total_minutes // 60:02d}:{total_minutes % 60:02d}"
-
-    @staticmethod
     def _parse_hhmm_minutes(value: str) -> Optional[int]:
         match = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", str(value or ""))
         if not match:
@@ -972,14 +1070,6 @@ class PortraitGalleryApp:
         logger.info("下次日程生成已设置: %s", run_at.strftime("%Y-%m-%d %H:%M"))
         return run_at
 
-    def _is_schedule_generation_window_now(self) -> bool:
-        mode, start_minute, end_minute = self._schedule_time_config()
-        now = self._naive_now()
-        current_minute = now.hour * 60 + now.minute
-        if mode == "fixed":
-            return current_minute == start_minute
-        return start_minute <= current_minute < end_minute
-
     def _next_schedule_retry_time(self) -> Optional[datetime]:
         mode, start_minute, end_minute = self._schedule_time_config()
         if mode != "window":
@@ -1052,6 +1142,9 @@ class PortraitGalleryApp:
         if prepared_xiaohongshu_reference.get("path"):
             schedule_kwargs = {
                 "outfit_reference_path": prepared_xiaohongshu_reference["path"],
+                "outfit_reference_selection_source": prepared_xiaohongshu_reference.get(
+                    "selection_source", ""
+                ),
                 "xiaohongshu_search_query": xiaohongshu_search_query,
             }
         entry = await self.scheduler_gen.generate_today(**schedule_kwargs)
@@ -1062,6 +1155,11 @@ class PortraitGalleryApp:
             return entry
 
         logger.info(f"日程生成成功: {entry.outfit_style} | reference_query={entry.reference_query[:60]}")
+
+        self._bind_xiaohongshu_schedule_reference(
+            entry,
+            prepared_xiaohongshu_reference,
+        )
 
         # 先保存 date-key 日程；后续图片条目会去掉全天计划字段，避免卡片重复承载大块日程。
         save_schedule_entry(self.data_dir, entry)
@@ -1083,7 +1181,10 @@ class PortraitGalleryApp:
         selected_reference = {}
         if entry.prompt and entry.status == "ok":
             selected_reference = xiaohongshu_reference
-            if not selected_reference:
+            locked_schedule_reference = bool(
+                entry.xiaohongshu_reference_filename
+            )
+            if not selected_reference and not locked_schedule_reference:
                 selected_reference = await self._select_reference_for_generation({
                     "source": "daily_initial",
                     "outfit_style": entry.outfit_style,
@@ -1093,6 +1194,11 @@ class PortraitGalleryApp:
                     "schedule": entry.schedule,
                     "schedule_details": entry.schedule_details,
                 })
+            elif not selected_reference and locked_schedule_reference:
+                logger.error(
+                    "日程绑定参考图不可用，初始图片按已锁定的日程文字无参考生图，不静默替换: %s",
+                    entry.xiaohongshu_reference_filename,
+                )
             filename = await self.image_gen.generate_for_outfit(
                 entry.prompt,
                 entry.outfit_style,
@@ -1169,12 +1275,14 @@ class PortraitGalleryApp:
         theme = self.scheduler_gen._normalize_theme_day(theme_day)
         mode = str(mode or "custom").strip().lower()
         if mode == "random" or not theme:
-            theme = self.scheduler_gen.random_theme_day()
+            # 使用 LLM 生成全新的创意主题
+            theme = await self.scheduler_gen.generate_random_theme_day()
             mode = "random"
         else:
             mode = "custom"
 
         theme_description = re.sub(r"\s+", " ", str(description or "")).strip()
+
         if not theme_description and mode == "custom":
             theme_description = re.sub(r"\s+", " ", str(theme_day or "")).strip()
         if mode != "custom":
@@ -1213,16 +1321,22 @@ class PortraitGalleryApp:
         }
         if prepared_reference.get("path"):
             schedule_kwargs["outfit_reference_path"] = prepared_reference["path"]
+            schedule_kwargs["outfit_reference_selection_source"] = prepared_reference.get(
+                "selection_source", ""
+            )
 
         entry = await self.scheduler_gen.generate_today(**schedule_kwargs)
         if not entry or entry.status != "ok" or entry.source == "fallback":
             logger.error("主题日生成失败: date=%s theme=%s", schedule_date_text, theme)
             return entry
 
+        # 只记录真正生成成功的主题，避免失败重试污染短期去重历史。
+        self.scheduler_gen.record_theme_usage(theme, schedule_date)
         entry.source = "theme_day"
         entry.theme_day = theme
         entry.theme_day_mode = mode
         entry.theme_description = theme_description
+        self._bind_xiaohongshu_schedule_reference(entry, prepared_reference)
         if persist:
             save_schedule_entry(self.data_dir, entry)
         notify(
@@ -1589,6 +1703,14 @@ class PortraitGalleryApp:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         getattr(self, "_custom_caption_tasks", set()).clear()
+
+    async def _cleanup_background_tasks(self, _app) -> None:
+        tasks = [task for task in getattr(self, "_background_tasks", set()) if not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        getattr(self, "_background_tasks", set()).clear()
 
     async def _cleanup_image_spool_sync(self, _app) -> None:
         task = getattr(self, "_image_spool_sync_task", None)
@@ -2959,19 +3081,32 @@ class PortraitGalleryApp:
             )
         elif engine == "gptimage" and is_scheduled_reroll and reroll_uses_today_schedule:
             schedule_context_entry = self._today_schedule_entry()
-            selected_reference = await self._select_reference_for_generation({
-                "source": "cron_reroll",
-                "schedule_time": schedule_time,
-                "theme": reroll_theme,
-                "activity": schedule_time,
-                "outfit_style": schedule_context_entry.get("outfit_style", ""),
-                "outfit": schedule_context_entry.get("outfit", ""),
-                "reference_query": schedule_context_entry.get("reference_query", ""),
-                "prompt": schedule_context_entry.get("prompt", ""),
-                "schedule": schedule_context_entry.get("schedule", ""),
-                "schedule_prompt": schedule_context_entry.get("schedule_prompt", ""),
-                "schedule_details": schedule_context_entry.get("schedule_details", []),
-            })
+            selected_reference, reroll_ref_images = (
+                await self._xiaohongshu_schedule_generation_reference(
+                    str(original_date),
+                    schedule_context_entry,
+                )
+            )
+            reroll_xiaohongshu_outfit_reference = bool(reroll_ref_images)
+            if not selected_reference:
+                selected_reference = self._schedule_identity_reference()
+            if not selected_reference and not (
+                schedule_context_entry.get("outfit_reference_disabled") is True
+                or schedule_context_entry.get("xiaohongshu_reference_filename")
+            ):
+                selected_reference = await self._select_reference_for_generation({
+                    "source": "cron_reroll",
+                    "schedule_time": schedule_time,
+                    "theme": reroll_theme,
+                    "activity": schedule_time,
+                    "outfit_style": schedule_context_entry.get("outfit_style", ""),
+                    "outfit": schedule_context_entry.get("outfit", ""),
+                    "reference_query": schedule_context_entry.get("reference_query", ""),
+                    "prompt": schedule_context_entry.get("prompt", ""),
+                    "schedule": schedule_context_entry.get("schedule", ""),
+                    "schedule_prompt": schedule_context_entry.get("schedule_prompt", ""),
+                    "schedule_details": schedule_context_entry.get("schedule_details", []),
+                })
             ref_image = selected_reference.get("path", "")
             reroll_no_auto_style = not bool(ref_image)
 
@@ -3990,6 +4125,68 @@ class PortraitGalleryApp:
                     continue
                 if not re.fullmatch(r"\d{2}:\d{2}", time_text):
                     continue
+
+                # A competing startup can recover the gallery entry first and
+                # leave the original generation failure record untouched. In
+                # that state the image exists and is marked delivery_failed,
+                # but manual retry incorrectly reports it as already done.
+                existing_delivery_entry = None
+                existing_delivery_filename = ""
+                existing_delivery_path = ""
+                for entry in schedule_data.values():
+                    if not isinstance(entry, dict):
+                        continue
+                    if (
+                        entry.get("date") != date_text
+                        or entry.get("status") != "ok"
+                        or entry.get("source") != "cron"
+                        or entry.get("delivery_status") != "failed"
+                    ):
+                        continue
+                    entry_time = self._slot_key_for_schedule_time(
+                        str(entry.get("schedule_time") or entry.get("time") or ""),
+                        date_text,
+                    )[1]
+                    if entry_time != time_text:
+                        continue
+                    filename = os.path.basename(str(entry.get("image_filename") or ""))
+                    image_path = self._photo_image_path(filename)
+                    if filename and image_path:
+                        existing_delivery_entry = entry
+                        existing_delivery_filename = filename
+                        existing_delivery_path = image_path
+
+                if existing_delivery_entry is not None:
+                    image_meta = metadata.get(existing_delivery_filename)
+                    image_meta = image_meta if isinstance(image_meta, dict) else {}
+                    delivery_error = str(
+                        existing_delivery_entry.get("delivery_error")
+                        or image_meta.get("delivery_error")
+                        or "delivery_interrupted_before_send"
+                    ).strip()
+                    failed.update({
+                        "reason": "delivery_failed",
+                        "image_filename": existing_delivery_filename,
+                        "image_path": existing_delivery_path,
+                        "caption": str(
+                            existing_delivery_entry.get("caption")
+                            or image_meta.get("caption")
+                            or failed.get("caption")
+                            or ""
+                        ),
+                        "error": delivery_error,
+                        "error_summary": (
+                            "图片已生成但发送状态恢复不完整；重发会使用原图，不会重新生图"
+                        ),
+                    })
+                    self._failed_photo_jobs[slot_key] = failed
+                    changed = True
+                    logger.warning(
+                        "已修复定时原图的重发记录: slot=%s image=%s",
+                        slot_key,
+                        existing_delivery_filename,
+                    )
+                    continue
                 if self._check_photo_exists_for_slot(date_text, time_text):
                     continue
 
@@ -4255,6 +4452,7 @@ class PortraitGalleryApp:
     def _today_completed_photo_count(self) -> int:
         today_str = self._today().isoformat()
         seen = set()
+        current_schedule_times = set(self._today_schedule_activity_map())
         try:
             all_data = ScheduleStore(self.data_dir).load()
             for key, entry in all_data.items():
@@ -4267,6 +4465,12 @@ class PortraitGalleryApp:
                 if str(entry.get("source") or "").strip() not in SCHEDULED_PHOTO_SOURCES:
                     continue
                 if entry.get("delivery_status") in {"sending", "failed"}:
+                    continue
+                photo_time = self._slot_key_for_schedule_time(
+                    str(entry.get("schedule_time") or entry.get("time") or ""),
+                    today_str,
+                )[1]
+                if not photo_time or photo_time not in current_schedule_times:
                     continue
                 img_file = entry.get("image_filename", "")
                 if img_file and self._photo_image_exists(img_file):
@@ -4807,6 +5011,26 @@ class PortraitGalleryApp:
             )
             if field == "穿搭":
                 entry["outfit_keywords"] = value
+                # A saved XHS image is treated as the authoritative outfit
+                # source during scheduled generation. Keeping that binding
+                # after a manual outfit edit makes the image model reproduce
+                # the old clothes even though the visible plan was changed.
+                for reference_field in (
+                    "xiaohongshu_reference_id",
+                    "xiaohongshu_reference_filename",
+                    "xiaohongshu_reference_label",
+                    "xiaohongshu_reference_selection_source",
+                ):
+                    entry[reference_field] = ""
+                entry["outfit_reference_disabled"] = True
+                entry["outfit_reference_disabled_reason"] = "manual_outfit_edit"
+                # These prose fields were authored around the previous outfit
+                # and can otherwise reintroduce it ahead of schedule_details.
+                entry["reference_query"] = ""
+                entry["prompt"] = ""
+                entry["photo_style_en"] = ""
+                entry["caption"] = ""
+                entry["caption_status"] = "pending"
             entry["outfit_edited_at"] = self._now().isoformat()
             entry["outfit_edit_source"] = "web"
             all_data[schedule_key] = entry
@@ -4826,12 +5050,12 @@ class PortraitGalleryApp:
         )
         return result
 
-    def rebuild_photo_jobs(self) -> list:
+    async def rebuild_photo_jobs(self) -> list:
         """Rebuild dynamic photo jobs from today's saved schedule."""
         self._prune_photo_jobs_for_limit()
         today_str = self._today().isoformat()
         schedule_text = self._today_schedule_text(today_str)
-        asyncio.create_task(self._schedule_dynamic_photos(schedule_text, today_str))
+        await self._schedule_dynamic_photos(schedule_text, today_str)
         return self.list_photo_jobs()
 
     @staticmethod
@@ -5158,6 +5382,7 @@ class PortraitGalleryApp:
         """List actual pending APScheduler photo jobs for the Web UI."""
         self._expire_stale_photo_jobs()
         activity_by_time = self._today_schedule_activity_map()
+        current_schedule_times = set(activity_by_time)
         jobs = []
         today_str = self._today().isoformat()
         seen_times = set()
@@ -5178,6 +5403,8 @@ class PortraitGalleryApp:
             schedule_date = self._dynamic_job_schedule_date(job, local_run_at)
             time_text = self._dynamic_job_slot_time(job, local_run_at)
             if not time_text:
+                continue
+            if schedule_date == today_str and time_text not in current_schedule_times:
                 continue
             hour, minute = (int(part) for part in time_text.split(":", 1))
             theme = str(meta.get("theme") or "").strip()
@@ -5204,6 +5431,8 @@ class PortraitGalleryApp:
         for slot_key in sorted(self._photo_jobs_inflight):
             date_text, _, time_text = slot_key.partition(" ")
             if date_text != today_str or not re.match(r'^\d{2}:\d{2}$', time_text):
+                continue
+            if time_text not in current_schedule_times:
                 continue
             if time_text in seen_times:
                 continue
@@ -5234,6 +5463,8 @@ class PortraitGalleryApp:
         for slot_key, failed in sorted(self._failed_photo_jobs.items()):
             date_text, _, time_text = slot_key.partition(" ")
             if date_text != today_str or not re.match(r'^\d{2}:\d{2}$', time_text):
+                continue
+            if time_text not in current_schedule_times:
                 continue
             delivery_failed = failed.get("reason") == "delivery_failed"
             if time_text in seen_times or (
@@ -5387,7 +5618,9 @@ class PortraitGalleryApp:
                     return {"status": "running", "time": time_text, "action": "resend"}
                 self._mark_photo_job_inflight(slot_key)
             logger.info("手动重发已有图片: %s image=%s", time_text, os.path.basename(image_path))
-            asyncio.create_task(self._retry_photo_delivery(slot_key, dict(failed)))
+            task = asyncio.create_task(self._retry_photo_delivery(slot_key, dict(failed)))
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
             return {
                 "status": "queued",
                 "action": "resend",
@@ -5451,7 +5684,9 @@ class PortraitGalleryApp:
         theme = self._theme_for_hour(int(time_text.split(":", 1)[0]))
         schedule_text_for_job = f"{time_text} {activity}".strip()
         logger.info(f"手动重试生图任务: {time_text} theme={theme} activity={activity[:30]}")
-        asyncio.create_task(self._backfill_photo_job(theme, schedule_text_for_job, slot_key))
+        task = asyncio.create_task(self._backfill_photo_job(theme, schedule_text_for_job, slot_key))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
         return {"status": "queued", "time": time_text, "theme": theme, "activity": activity}
 
     async def photo_job(
@@ -5543,7 +5778,27 @@ class PortraitGalleryApp:
             resolved_schedule_date,
             daily_entry,
         )
+        outfit_reference_disabled = daily_entry.get("outfit_reference_disabled") is True
+        locked_schedule_reference = bool(
+            daily_entry.get("xiaohongshu_reference_filename")
+        )
         if not selected_reference:
+            selected_reference = self._schedule_identity_reference()
+            if selected_reference and outfit_reference_disabled:
+                logger.info(
+                    "旧穿搭参考已禁用，定时生图仍使用固定人物脸部参考: %s",
+                    selected_reference.get("filename", ""),
+                )
+            elif selected_reference and locked_schedule_reference:
+                logger.warning(
+                    "日程绑定的穿搭参考不可用，本次仅使用固定人物脸部参考: %s",
+                    selected_reference.get("filename", ""),
+                )
+        if (
+            not selected_reference
+            and not locked_schedule_reference
+            and not outfit_reference_disabled
+        ):
             selected_reference = await self._select_reference_for_generation({
                 "source": "cron",
                 "theme": theme,
@@ -5557,6 +5812,11 @@ class PortraitGalleryApp:
                 "schedule_prompt": daily_entry.get("schedule_prompt", ""),
                 "schedule_details": daily_entry.get("schedule_details", []),
             })
+        elif not selected_reference and locked_schedule_reference:
+            logger.error(
+                "日程绑定参考图不可用，本次按已锁定的日程文字无参考生图，不静默替换: %s",
+                daily_entry.get("xiaohongshu_reference_filename", ""),
+            )
         if selected_reference.get("path"):
             cmd.extend(["--ref-image", selected_reference["path"]])
             if xiaohongshu_refs:
@@ -5895,6 +6155,7 @@ class PortraitGalleryApp:
                 f"MEDIA:{image_path}",
                 f"{label}图片",
                 required=True,
+                assume_delivered_on_timeout=channel == "telegram",
             )
             if not image_ok:
                 logger.error(f"{label}发送失败: 图片未送达，跳过文案发送")
@@ -5986,6 +6247,13 @@ class PortraitGalleryApp:
             )
         except subprocess.TimeoutExpired:
             logger.warning(f"OpenClaw {label}推送超时")
+            if channel == "telegram":
+                logger.warning(
+                    "OpenClaw TG推送结果未知；为避免重复图片，"
+                    "停止 fallback 并按已送达处理"
+                )
+                self._last_delivery_error = ""
+                return True
             self._last_delivery_error = "openclaw_delivery_timeout"
             return False
         except Exception as e:
@@ -5996,6 +6264,14 @@ class PortraitGalleryApp:
         output = self._hermes_send_output(result.stdout, result.stderr)
         if result.returncode == 0:
             logger.info(f"OpenClaw {label}推送成功")
+            self._last_delivery_error = ""
+            return True
+        if channel == "telegram" and is_ambiguous_delivery_timeout(output):
+            logger.warning(
+                "OpenClaw TG推送结果未知；为避免重复图片，"
+                "停止 fallback 并按已送达处理: output=%s",
+                output,
+            )
             self._last_delivery_error = ""
             return True
         logger.warning(f"OpenClaw {label}推送失败: exit={result.returncode}, output={output}")
@@ -6009,6 +6285,7 @@ class PortraitGalleryApp:
         message: str,
         label: str,
         required: bool = True,
+        assume_delivered_on_timeout: bool = False,
     ) -> bool:
         """Run `hermes send` with outer retry/backoff for Weixin rate limits."""
         attempts = 1 + len(WECHAT_RETRY_DELAYS_SECONDS)
@@ -6018,7 +6295,7 @@ class PortraitGalleryApp:
         for attempt_idx in range(attempts):
             attempt_no = attempt_idx + 1
             if attempt_idx:
-                delay = retry_after or WECHAT_RETRY_DELAYS_SECONDS[attempt_idx - 1]
+                delay = retry_after or WECHAT_RETRY_DELAYS_SECONDS[min(attempt_idx - 1, len(WECHAT_RETRY_DELAYS_SECONDS) - 1)]
                 logger.info(f"{label}发送重试等待 {delay}s ({attempt_no}/{attempts})")
                 await asyncio.sleep(delay)
             await self._wait_hermes_send_cooldown(label)
@@ -6038,6 +6315,13 @@ class PortraitGalleryApp:
             except subprocess.TimeoutExpired:
                 last_output = f"hermes send timed out after {WECHAT_SEND_TIMEOUT_SECONDS}s"
                 logger.warning(f"{label}发送超时: attempt={attempt_no}/{attempts}")
+                if assume_delivered_on_timeout:
+                    logger.warning(
+                        f"{label}发送结果未知；为避免重复图片，"
+                        "停止自动重试并按已送达处理"
+                    )
+                    self._last_delivery_error = ""
+                    return True
                 continue
             except Exception as e:
                 last_output = str(e)
@@ -6051,6 +6335,13 @@ class PortraitGalleryApp:
                 return True
 
             last_output = output or f"exit code {result.returncode}"
+            if assume_delivered_on_timeout and is_ambiguous_delivery_timeout(last_output):
+                logger.warning(
+                    f"{label}发送结果未知；为避免重复图片，"
+                    f"停止自动重试并按已送达处理: output={last_output}"
+                )
+                self._last_delivery_error = ""
+                return True
             if self._is_wechat_context_error(last_output):
                 log_fn = logger.error if required else logger.warning
                 log_fn(
@@ -6066,7 +6357,7 @@ class PortraitGalleryApp:
                 retry_after = max(1.0, cooldown_seconds + WECHAT_COOLDOWN_BUFFER_SECONDS)
                 self._mark_hermes_send_cooldown(retry_after)
             elif retryable and attempt_no < attempts:
-                retry_after = float(WECHAT_RETRY_DELAYS_SECONDS[attempt_idx])
+                retry_after = float(WECHAT_RETRY_DELAYS_SECONDS[min(attempt_idx, len(WECHAT_RETRY_DELAYS_SECONDS) - 1)])
             log_fn = logger.warning if (retryable and attempt_no < attempts) or not required else logger.error
             log_fn(
                 f"{label}发送失败: attempt={attempt_no}/{attempts}, "
@@ -6239,7 +6530,8 @@ class PortraitGalleryApp:
 
         if need_generate:
             logger.info("今日尚未生成完整日程，启动后台补生成...")
-            asyncio.create_task(self.daily_job())
+            task = asyncio.create_task(self.daily_job())
+            self._track_background_task(task, "daily_job_startup")
             return
 
         logger.info("今日已有数据")
@@ -6258,7 +6550,9 @@ class PortraitGalleryApp:
         await site.start()
         logger.info(f"画廊启动: http://{self.web_server.host}:{self.web_server.port}")
 
-        self._image_spool_sync_task = asyncio.create_task(self._image_spool_sync_loop())
+        task = asyncio.create_task(self._image_spool_sync_loop())
+        self._track_background_task(task, "image_spool_sync")
+        self._image_spool_sync_task = task
 
         await self._restore_daily_schedule_state()
 

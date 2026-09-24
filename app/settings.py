@@ -730,15 +730,6 @@ def get_nested(data: dict, path: str, default: Any = None) -> Any:
     return current
 
 
-def unique_values(*values: Any) -> list[str]:
-    result: list[str] = []
-    for value in values:
-        text = _non_empty(value)
-        if text and text not in result:
-            result.append(text)
-    return result
-
-
 def normalize_llm_models(*values: Any) -> list[str]:
     """Return a stable, de-duplicated ordered LLM model chain."""
     result: list[str] = []

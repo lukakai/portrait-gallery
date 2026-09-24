@@ -148,7 +148,7 @@ def _post_llm_with_retry(label: str, model: str, payload: dict, post_func, attem
                 f"[{label}] llm request failed: model={model} attempt={attempt}/{attempts} status={status or 'no response'} detail={detail}",
                 file=sys.stderr,
             )
-            if status in _LLM_DIRECT_FALLBACK_STATUSES or _llm_model_unavailable(detail):
+            if status in _LLM_DIRECT_FALLBACK_STATUSES or model_unavailable(detail):
                 return None
             if attempt < attempts and (resp is None or status in _LLM_RETRYABLE_STATUSES):
                 time.sleep(1)
@@ -659,6 +659,26 @@ def _caption_pick(options: list[str], *seed_parts: str) -> str:
     return options[_caption_seed(*seed_parts) % len(options)]
 
 
+def _caption_activity_focus(activity: str, limit: int = 26) -> str:
+    """Keep the concrete action/object for a local caption fallback."""
+    text = re.sub(r"\s+", " ", str(activity or "")).strip(" ，,、；;。.!！?")
+    if not text:
+        return ""
+    action_words = (
+        "挑选", "采摘", "选出", "领取", "确认", "整理", "制作", "摆盘",
+        "记录", "阅读", "练习", "参观", "购买", "拍下", "拍摄", "享用",
+        "品尝", "参加", "完成", "浇水", "修剪", "散步", "慢走", "铺开",
+        "勾勒", "校对", "核对", "搭配", "入座", "抵达", "写",
+    )
+    positions = [text.find(word) for word in action_words if text.find(word) >= 0]
+    if positions:
+        text = text[min(positions):]
+    for separator in ("供茶席", "用来", "为了", "以便"):
+        if separator in text:
+            text = text.split(separator, 1)[0].rstrip(" ，,、；;")
+    return _trim_caption_piece(text, limit)
+
+
 def _caption_conflicts_with_schedule(caption: str, schedule_time: str = "") -> bool:
     activity = _caption_activity(schedule_time)
     if not activity or not caption:
@@ -720,64 +740,94 @@ def _personalized_caption_fallback(theme: str, persona: dict, schedule_time: str
         specific_templates = []
         if any(word in activity_key for word in ("歌会", "唱歌", "情歌", "练歌", "歌曲", "吉他曲", "曲目")):
             specific_templates.extend([
-                f"{character}先把这一段唱顺，眼前这首不留含糊。",
+                "这一段的节拍和换气再对一遍，先把容易卡住的地方唱顺。",
                 "节拍和换气再对一遍，这会儿只管把歌练稳。",
-                f"{character}把耳返听清楚，先专心处理这一首。",
+                "耳返里这句还不够稳，再听清楚一点重新唱一遍。",
             ])
         if any(word in activity_key for word in ("直播", "开播", "设备", "妆容", "灯光", "麦克风", "麦")):
             specific_templates.extend([
-                f"{character}把灯光和麦逐项确认，先把手上的准备做稳。",
+                "灯光、麦和镜头位置得逐项确认，别漏掉影响画面的细节。",
                 "口红、眼妆和镜头位置再看一遍，眼前的小细节别漏。",
-                f"{character}先专心试设备，把当前这一步检查清楚。",
+                "设备再试一次，声音和画面都稳定了才放心。",
             ])
         if any(word in activity_key for word in ("厨房", "牛排", "奶茶", "做饭", "晚餐", "甜点", "午餐", "早餐", "牛奶", "松饼")):
             specific_templates.extend([
-                f"{character}先盯紧火候，把手上这一份认真做好。",
+                "火候得盯紧一点，手上这一份不能在最后几分钟出岔子。",
                 "味道再确认一下，这会儿先不让锅里的节奏乱掉。",
-                f"{character}把眼前的步骤做完，别在关键火候上分心。",
+                "这一步按顺序做完，关键火候可不能分心。",
             ])
         if any(word in activity_key for word in ("电脑", "游戏", "速通", "Live2D", "平板", "建模", "耳机")):
             specific_templates.extend([
-                f"{character}先把卡住的地方拆开处理，注意力放在这一屏。",
+                "卡住的地方拆开看一遍，先把这一屏的问题理清楚。",
                 "这个细节再核对一遍，当前这一步不能含糊。",
-                f"{character}盯着屏幕理清思路，先解决眼前最麻烦的部分。",
+                "先解决屏幕上最麻烦的部分，其他问题一个个来。",
             ])
         if any(word in activity_key for word in ("动漫", "新番", "追番", "电视", "沙发", "抱枕")):
             specific_templates.extend([
-                f"{character}把抱枕放顺手，安静看完眼前这一段。",
+                "抱枕放顺手一点，这段正到关键处，可别漏掉台词。",
                 "这一集正看到关键处，先把注意力留在剧情里。",
-                f"{character}暂时不分心，认真把当前进度看下去。",
+                "这段信息量有点大，还是认真看完再想前面的伏笔。",
             ])
         if any(word in activity_key for word in ("床", "睡", "护肤", "洗澡", "被窝", "枕头", "晚安")):
             specific_templates.extend([
-                f"{character}把眼前的洗漱和护理慢慢做好，让身体放松下来。",
+                "洗漱和护理慢慢做好，今天紧绷的劲儿也该放下来了。",
                 "这会儿不赶时间，先把当前的休息节奏安顿好。",
-                f"{character}把枕头和被子整理舒服，专心让自己静下来。",
+                "枕头和被子整理舒服一点，躺下就不想再折腾了。",
             ])
         if any(word in activity_key for word in ("街", "散步", "路灯", "公园", "出门", "逛")):
             specific_templates.extend([
-                f"{character}放慢脚步看看周围，把这段路走得自在一点。",
+                "脚步放慢一点，正好把沿路没留意到的地方看清楚。",
                 "人多的地方先绕开，按自己的节奏继续走。",
-                f"{character}边走边留意脚下，先享受眼前这段路。",
+                "边走边留意脚下，这段路不用赶，舒服最重要。",
             ])
         if any(word in activity_key for word in ("阳台", "摇椅", "小憩", "打盹", "薄毯", "沙发", "抱枕", "发呆")):
             specific_templates.extend([
-                f"{character}把毯子盖好，先安心享受眼前这段休息。",
+                "毯子盖好一点，这一小会儿什么都不做也没关系。",
                 "呼吸慢下来，这会儿只需要让自己放松一点。",
-                f"{character}靠稳一点，专心把这一小段空闲留给自己。",
+                "靠稳一点，难得有这一小段空闲，先好好歇会儿。",
             ])
         if any(word in activity_key for word in ("整理房间", "房间", "浇水", "多肉", "植物")):
             specific_templates.extend([
-                f"{character}先把眼前这盆照顾好，水量和叶片都看仔细。",
+                "这盆的水量和叶片状态得看仔细，别一不小心浇多了。",
                 "手边这一块慢慢整理，先让眼前清爽起来。",
-                f"{character}专心收好正在处理的东西，不让桌面越理越乱。",
+                "正在处理的东西先分好类，别让桌面越理越乱。",
+            ])
+        if any(word in activity_key for word in ("炭笔", "线稿", "素描", "勾勒", "速写", "画稿", "草图")):
+            specific_templates.extend([
+                "炭笔的轻重再收一点，人物动作线得先抓准，细节可以慢慢补。",
+                "这组动态线还不够松，先用几笔把重心和转折找出来。",
+                "线稿别急着画满，先确认人物的重心和动作方向有没有跑掉。",
             ])
 
+        selection_words = ("挑选", "采摘", "选出")
+        produce_words = (
+            "小番茄", "番茄", "迷迭香", "果蔬", "香草", "蔬菜", "水果",
+            "花材", "花朵", "枝叶", "菜园", "果园",
+        )
+        if (
+            any(word in activity_key for word in selection_words)
+            and any(word in activity_key for word in produce_words)
+        ):
+            if "番茄" in activity_key and "迷迭香" in activity_key:
+                specific_templates = [
+                    "小番茄要挑颜色匀、没有磕碰的，迷迭香也得选枝叶精神一点的。",
+                    "先看看小番茄表皮有没有碰伤，迷迭香要挑叶子完整、香气清爽的。",
+                    "番茄和迷迭香都别随手拿，颜色、香气和枝叶状态得一一看过。",
+                ]
+            else:
+                focus = _caption_activity_focus(activity)
+                specific_templates = [
+                    f"{focus}得看清新鲜度和状态，蔫掉或磕碰的可不能混进去。",
+                    f"{focus}不能只看第一眼，颜色、气味和完整度都得过一遍。",
+                    f"{focus}慢一点比较，挑到状态最好的才放心。",
+                ]
+
+        focus = _caption_activity_focus(activity)
         generic_templates = [
-            f"{character}先把眼前这件事认真做好，不急着想别的。",
-            "现在只管手上这一项，按自己的节奏慢慢来。",
-            f"{character}把注意力放回当前动作，先不让思绪跑远。",
-            "眼前这一步做稳就好，不需要把自己催得太紧。",
+            f"{focus}，得慢一点，我想把手边这些细节逐个看清楚。",
+            f"{focus}，不能太赶，先把最容易出错的地方顾好。",
+            f"{focus}，先照自己的节奏来，别漏了眼前的小细节。",
+            f"{focus}，再仔细一点，做稳了心里才踏实。",
         ]
         templates = specific_templates or generic_templates
         return _shorten_caption(_caption_pick(templates, theme, schedule_time, character, user_name), 72)
@@ -987,6 +1037,13 @@ def _caption_has_tone_problem(caption: str, schedule_time: str = "") -> bool:
 
 def _caption_is_generic_template(caption: str) -> bool:
     text = re.sub(r"\s+", "", str(caption or ""))
+    old_fallback_markers = (
+        "把注意力放回当前动作", "先不让思绪跑远",
+        "先把眼前这件事认真做好", "现在只管手上这一项",
+        "眼前这一步做稳就好",
+    )
+    if any(marker in text for marker in old_fallback_markers):
+        return True
     markers = ("刚刚", "拍下这一刻", "穿搭和心情", "分享给")
     return sum(1 for marker in markers if marker in text) >= 3
 

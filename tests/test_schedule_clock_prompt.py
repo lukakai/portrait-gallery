@@ -444,6 +444,75 @@ class ScheduleClockPromptTest(unittest.TestCase):
         self.assertNotIn("下午", caption)
         self.assertNotIn("明天", caption)
 
+    def test_caption_fallback_keeps_concrete_produce_context(self):
+        schedule = "10:33 在庄园果蔬木架区挑选当季小番茄与迷迭香供茶席点缀"
+
+        caption = zhuzhu_core._personalized_caption_fallback(
+            "morning",
+            {"name": "雪枫", "user_name": "用户"},
+            schedule,
+        )
+
+        self.assertIn("番茄", caption)
+        self.assertIn("迷迭香", caption)
+        self.assertNotIn("雪枫把注意力", caption)
+        self.assertFalse(zhuzhu_core._caption_rejection_reason(caption, schedule))
+
+    def test_generic_caption_fallback_keeps_an_activity_anchor(self):
+        caption = zhuzhu_core._personalized_caption_fallback(
+            "noon",
+            {"name": "雪枫", "user_name": "用户"},
+            "15:20 在印刷工作室校对新色卡编号",
+        )
+
+        self.assertIn("色卡编号", caption)
+        self.assertNotIn("雪枫把注意力", caption)
+
+    def test_drawing_caption_fallback_uses_drawing_specific_thought(self):
+        caption = zhuzhu_core._personalized_caption_fallback(
+            "morning",
+            {"name": "雪枫", "user_name": "用户"},
+            "09:28 在客厅地板铺开大幅牛皮纸，用炭笔勾勒人物动态线稿",
+        )
+
+        self.assertTrue(any(word in caption for word in ("炭笔", "动态线", "线稿")))
+        self.assertFalse(
+            zhuzhu_core._caption_is_generic_template(caption)
+        )
+
+    def test_gallery_recognizes_legacy_context_free_caption(self):
+        self.assertTrue(
+            GalleryServer._is_legacy_generic_schedule_caption(
+                "雪枫把注意力放回当前动作，先不让思绪跑远。"
+            )
+        )
+        self.assertFalse(
+            GalleryServer._is_legacy_generic_schedule_caption(
+                "小番茄要挑颜色匀、没有磕碰的，迷迭香也得选枝叶精神一点的。"
+            )
+        )
+
+    def test_gallery_repairs_legacy_caption_from_schedule_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            server = GalleryServer.__new__(GalleryServer)
+            server.config = {}
+            server.data_dir = tmp
+
+            normalized = server._normalize_entry_display(
+                {
+                    "caption": "雪枫把注意力放回当前动作，先不让思绪跑远。",
+                    "schedule_time": (
+                        "10:33 在庄园果蔬木架区挑选当季小番茄与迷迭香供茶席点缀"
+                    ),
+                    "source": "cron",
+                },
+                {},
+            )
+
+        self.assertIn("番茄", normalized["caption"])
+        self.assertIn("迷迭香", normalized["caption"])
+        self.assertEqual("ready", normalized["caption_status"])
+
     def test_filename_timestamp_uses_configured_timezone(self):
         timestamp = 1784176761
         with patch.object(

@@ -74,6 +74,15 @@ class PortraitGalleryOutfitPlanEditTest(unittest.TestCase):
                     "schedule": "09:00 去咖啡馆\n15:00 逛公园",
                     "outfit": "风格：酷飒风\n发型：高马尾\n穿搭：黑色机车造型",
                     "outfit_keywords": "black biker outfit",
+                    "reference_query": "black biker portrait",
+                    "prompt": "woman wearing an old black biker outfit",
+                    "photo_style_en": "street photo of a black biker outfit",
+                    "caption": "今天穿黑色机车装出门。",
+                    "caption_status": "ready",
+                    "xiaohongshu_reference_id": "xhs-old",
+                    "xiaohongshu_reference_filename": "xhs-old.webp",
+                    "xiaohongshu_reference_label": "旧穿搭参考",
+                    "xiaohongshu_reference_selection_source": "validated_cache",
                     "schedule_details": [
                         {"time": "09:00", "hair_en": "ponytail", "outfit_en": "black outfit"},
                         {"time": "15:00", "hair_en": "ponytail", "outfit_en": "black outfit"},
@@ -94,6 +103,17 @@ class PortraitGalleryOutfitPlanEditTest(unittest.TestCase):
         self.assertIn("发型：低双马尾", saved["outfit"])
         self.assertIn("穿搭：白衬衫搭配黑色百褶裙", saved["outfit"])
         self.assertEqual("白衬衫搭配黑色百褶裙", saved["outfit_keywords"])
+        self.assertEqual("", saved["xiaohongshu_reference_id"])
+        self.assertEqual("", saved["xiaohongshu_reference_filename"])
+        self.assertEqual("", saved["xiaohongshu_reference_label"])
+        self.assertEqual("", saved["xiaohongshu_reference_selection_source"])
+        self.assertTrue(saved["outfit_reference_disabled"])
+        self.assertEqual("manual_outfit_edit", saved["outfit_reference_disabled_reason"])
+        self.assertEqual("", saved["reference_query"])
+        self.assertEqual("", saved["prompt"])
+        self.assertEqual("", saved["photo_style_en"])
+        self.assertEqual("", saved["caption"])
+        self.assertEqual("pending", saved["caption_status"])
         self.assertTrue(all(item["hair_en"] == "低双马尾" for item in saved["schedule_details"]))
         self.assertTrue(
             all(item["outfit_en"] == "白衬衫搭配黑色百褶裙" for item in saved["schedule_details"])

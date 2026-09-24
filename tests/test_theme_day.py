@@ -18,6 +18,23 @@ from web_server import GalleryServer  # noqa: E402
 
 
 class ThemeDayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_random_theme_uses_configured_llm_chain_without_legacy_model_attribute(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            scheduler = DailyScheduler(
+                {
+                    "config": {"timezone": "Asia/Shanghai"},
+                    "llm": {"models": ["configured-model"]},
+                },
+                tmpdir,
+            )
+            scheduler._call_llm = AsyncMock(return_value="星空列车探索日")
+
+            theme = await scheduler.generate_random_theme_day()
+
+        self.assertEqual("星空列车探索日", theme)
+        scheduler._call_llm.assert_awaited_once()
+        self.assertIsNone(scheduler._call_llm.await_args.kwargs["models_override"])
+
     def test_theme_day_prompt_turns_a_theme_into_a_full_day_constraint(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             scheduler = DailyScheduler({"config": {"timezone": "Asia/Shanghai"}}, tmpdir)
@@ -442,21 +459,14 @@ class ThemeDayTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("保留审查器未命中的核心体验、精彩锚点和整体节奏", targeted_prompt)
             self.assertNotIn("上一候选的非过渡核心活动、地点、道具、步骤和结果关系都视为废弃草稿", targeted_prompt)
 
-    async def test_theme_day_ignores_disliked_outfit_similarity_hard_block(self):
+    async def test_theme_day_reference_cannot_override_disliked_outfit_hard_block(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             scheduler = DailyScheduler({"config": {"timezone": "Asia/Shanghai"}}, tmpdir)
-            scheduler._call_llm = AsyncMock(side_effect=[
-                json.dumps(self._valid_theme_day_data(), ensure_ascii=False),
-                json.dumps({
-                    "needs_revision": False,
-                    "cross_day_repeat": False,
-                    "within_day_homogeneous": False,
-                    "dominant_themes": ["霍格沃兹体验"],
-                    "matches": [],
-                    "revision_guidance": "",
-                    "reason": "主题统一来自用户明确选择，内部活动仍有行动变化",
-                }, ensure_ascii=False),
-            ])
+            outfit_reference = Path(tmpdir) / "xiaohongshu-outfit.webp"
+            outfit_reference.write_bytes(b"reference")
+            scheduler._call_llm = AsyncMock(
+                return_value=json.dumps(self._valid_theme_day_data(), ensure_ascii=False)
+            )
             scheduler._disliked_outfit_similarity_error = Mock(
                 return_value="与用户标记不喜欢的穿搭高度相似"
             )
@@ -464,14 +474,12 @@ class ThemeDayTests(unittest.IsolatedAsyncioTestCase):
             entry = await scheduler.generate_today(
                 target_date=date(2026, 8, 1),
                 theme_day="霍格沃兹体验日",
+                outfit_reference_path=str(outfit_reference),
+                outfit_reference_selection_source="validated_cache",
             )
 
-            self.assertEqual("ok", entry.status)
-            self.assertEqual(2, scheduler._call_llm.await_count)
-            review_prompt = scheduler._call_llm.await_args_list[1].args[0]
-            self.assertIn("霍格沃兹体验日", review_prompt)
-            self.assertIn("不要只因多个活动共享该主题名称就要求改稿", review_prompt)
-            self.assertIn("主题只是叙事背景，不豁免同一工作流程", review_prompt)
+            self.assertEqual("failed", entry.status)
+            self.assertEqual(1, scheduler._call_llm.await_count)
             scheduler._disliked_outfit_similarity_error.assert_called_once()
 
     async def test_regular_schedule_keeps_disliked_outfit_similarity_hard_block(self):
@@ -645,6 +653,7 @@ class ThemeDayTests(unittest.IsolatedAsyncioTestCase):
         app.scheduler_gen = SimpleNamespace(
             _normalize_theme_day=lambda value: value,
             random_theme_day=Mock(return_value="不应使用的随机主题"),
+            record_theme_usage=Mock(),
             generate_today=AsyncMock(return_value=entry),
         )
         app.web_server = SimpleNamespace(
@@ -669,7 +678,100 @@ class ThemeDayTests(unittest.IsolatedAsyncioTestCase):
         kwargs = app.scheduler_gen.generate_today.await_args.kwargs
         self.assertEqual("未来都市通勤日", kwargs["theme_day"])
         self.assertEqual("custom", kwargs["theme_day_mode"])
+        app.scheduler_gen.record_theme_usage.assert_called_once_with(
+            "未来都市通勤日",
+            date(2026, 8, 1),
+        )
         app._schedule_dynamic_photos.assert_not_awaited()
+
+    async def test_theme_day_locks_the_reference_used_to_generate_its_schedule(self):
+        app = PortraitGalleryApp.__new__(PortraitGalleryApp)
+        app._today = lambda: date(2026, 8, 1)
+        entry = DailyEntry(
+            date="2026-08-01",
+            schedule="08:00 在玫瑰园散步",
+            status="ok",
+        )
+        app.scheduler_gen = SimpleNamespace(
+            _normalize_theme_day=lambda value: value,
+            random_theme_day=Mock(return_value="不应使用的随机主题"),
+            record_theme_usage=Mock(),
+            generate_today=AsyncMock(return_value=entry),
+        )
+        app.web_server = SimpleNamespace(
+            xiaohongshu_schedule_enabled=lambda: True,
+        )
+        app._prepare_xiaohongshu_schedule_reference = AsyncMock(return_value=({
+            "id": "xiaohongshu_schedule_locked",
+            "filename": "locked.webp",
+            "path": "/tmp/locked.webp",
+            "label": "今日穿搭 · 白色连衣裙",
+            "selection_source": "manual",
+        }, "花园下午茶穿搭"))
+        app._schedule_dynamic_photos = AsyncMock()
+        app.data_dir = "unused"
+
+        generated = await app.generate_theme_day(
+            "花园下午茶日",
+            mode="custom",
+            persist=False,
+            schedule_photos=False,
+        )
+
+        self.assertEqual("xiaohongshu_schedule_locked", generated.xiaohongshu_reference_id)
+        self.assertEqual("locked.webp", generated.xiaohongshu_reference_filename)
+        self.assertEqual("今日穿搭 · 白色连衣裙", generated.xiaohongshu_reference_label)
+        self.assertEqual(
+            "manual",
+            app.scheduler_gen.generate_today.await_args.kwargs[
+                "outfit_reference_selection_source"
+            ],
+        )
+
+    async def test_photo_generation_reuses_locked_schedule_reference_without_reselecting(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            outfit_path = Path(tmpdir) / "locked.webp"
+            face_path = Path(tmpdir) / "face.jpg"
+            outfit_path.write_bytes(b"outfit")
+            face_path.write_bytes(b"face")
+            ensure = AsyncMock(return_value={
+                "id": "new-reference-that-must-not-be-used",
+                "filename": "new.webp",
+                "path": str(Path(tmpdir) / "new.webp"),
+            })
+            app = PortraitGalleryApp.__new__(PortraitGalleryApp)
+            app.web_server = SimpleNamespace(
+                ensure_xiaohongshu_schedule_reference=ensure,
+                _preferred_xiaohongshu_identity_reference=lambda _value: str(face_path),
+                xiaohongshu_reference_store=SimpleNamespace(load=lambda: {
+                    "locked.webp": {
+                        "id": "xiaohongshu_schedule_locked",
+                        "filename": "locked.webp",
+                        "label": "今日穿搭 · 白色连衣裙",
+                        "source": "xiaohongshu",
+                        "scope": "daily_schedule",
+                    },
+                }),
+                _safe_reference_path=lambda _directory, filename: (
+                    str(outfit_path) if filename == "locked.webp" else ""
+                ),
+                xiaohongshu_reference_dir=tmpdir,
+            )
+            daily = DailyEntry(
+                date="2026-08-01",
+                xiaohongshu_reference_id="xiaohongshu_schedule_locked",
+                xiaohongshu_reference_filename="locked.webp",
+                xiaohongshu_reference_label="今日穿搭 · 白色连衣裙",
+            ).to_dict()
+
+            reference, refs = await app._xiaohongshu_schedule_generation_reference(
+                "2026-08-01",
+                daily,
+            )
+
+        self.assertEqual("locked.webp", reference["filename"])
+        self.assertEqual([str(outfit_path), str(face_path)], refs)
+        ensure.assert_not_awaited()
 
     async def test_random_theme_mode_selects_from_existing_theme_day_pipeline(self):
         app = PortraitGalleryApp.__new__(PortraitGalleryApp)
@@ -681,7 +783,8 @@ class ThemeDayTests(unittest.IsolatedAsyncioTestCase):
         )
         app.scheduler_gen = SimpleNamespace(
             _normalize_theme_day=lambda value: value,
-            random_theme_day=Mock(return_value="旧城寻宝日"),
+            generate_random_theme_day=AsyncMock(return_value="旧城寻宝日"),
+            record_theme_usage=Mock(),
             generate_today=AsyncMock(return_value=entry),
         )
         app.web_server = SimpleNamespace(
@@ -699,7 +802,11 @@ class ThemeDayTests(unittest.IsolatedAsyncioTestCase):
             schedule_photos=False,
         )
 
-        app.scheduler_gen.random_theme_day.assert_called_once_with()
+        app.scheduler_gen.generate_random_theme_day.assert_awaited_once_with()
+        app.scheduler_gen.record_theme_usage.assert_called_once_with(
+            "旧城寻宝日",
+            date(2026, 8, 1),
+        )
         self.assertEqual("旧城寻宝日", generated.theme_day)
         self.assertEqual("random", generated.theme_day_mode)
         kwargs = app.scheduler_gen.generate_today.await_args.kwargs

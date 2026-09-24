@@ -26,12 +26,15 @@ class WardrobeImageVersionTests(unittest.TestCase):
         self.data_dir = Path(self.tmp.name)
         self.ref_dir = self.data_dir / "references"
         self.wardrobe_dir = self.ref_dir / "wardrobe"
+        self.xiaohongshu_dir = self.ref_dir / "xiaohongshu"
         self.wardrobe_dir.mkdir(parents=True)
+        self.xiaohongshu_dir.mkdir(parents=True)
         (self.data_dir / "images").mkdir(parents=True)
         self.server = GalleryServer.__new__(GalleryServer)
         self.server.data_dir = str(self.data_dir)
         self.server.reference_dir = str(self.ref_dir)
         self.server.wardrobe_reference_dir = str(self.wardrobe_dir)
+        self.server.xiaohongshu_reference_dir = str(self.xiaohongshu_dir)
         self.server.image_dir = str(self.data_dir / "images")
         self.server._wardrobe_image_locks = {}
 
@@ -93,6 +96,49 @@ class WardrobeImageVersionTests(unittest.TestCase):
         # previous live file should be removed after successful archive
         self.assertFalse((self.wardrobe_dir / "wardrobe_abcd1234_old.png").exists())
         self.assertTrue(new_path.exists())
+
+    def test_regen_uses_saved_source_reference_and_outfit_keywords(self) -> None:
+        source_path = self.xiaohongshu_dir / "selected-look.webp"
+        Image.new("RGB", (32, 48), color=(240, 190, 210)).save(source_path, "WEBP")
+        new_path = self.wardrobe_dir / "wardrobe_abcd1234_ref.png"
+        Image.new("RGB", (40, 60), color=(240, 210, 220)).save(new_path)
+
+        def add_source(items):
+            item = dict(items[0])
+            item["source_reference_filename"] = source_path.name
+            item["source_reference_source"] = "xiaohongshu"
+            item["outfit_keywords"] = "pink fitted t-shirt, cream bow wide-leg pants, pink sneakers"
+            return [item]
+
+        self.server._update_favorite_outfits(add_source)
+
+        def fake_run(*args, **kwargs):
+            self.assertEqual(source_path.resolve(), Path(kwargs.get("ref_image")).resolve())
+            self.assertIn("pink fitted t-shirt", args[1])
+            self.assertIn("authoritative source", args[1])
+            return {
+                "filename": new_path.name,
+                "path": str(new_path),
+                "url": f"/local-refs/wardrobe/{new_path.name}",
+                "source": "wardrobe",
+                "model_name": "gpt-image-2",
+                "generation_mode": "img2img",
+                "file_size_bytes": new_path.stat().st_size,
+                "width": 40,
+                "height": 60,
+            }
+
+        with patch.object(self.server, "_run_hermes_image_generation", side_effect=fake_run):
+            result = asyncio.run(
+                self.server._generate_and_store_favorite_outfit_wardrobe_image(
+                    "abcd1234efgh5678",
+                    size="1024x1536",
+                    replace_existing=True,
+                )
+            )
+
+        self.assertEqual("img2img", result.get("generation_mode"))
+        self.assertEqual(source_path.name, result.get("ref_image"))
 
     def test_activate_restores_archived_and_keeps_current(self) -> None:
         # first create an archive by regenerating

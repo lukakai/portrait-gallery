@@ -313,6 +313,46 @@ class PhotoJobSizeCommandTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("--xiaohongshu-outfit-reference", command)
             app._select_reference_for_generation.assert_not_awaited()
 
+    async def test_photo_job_keeps_identity_ref_when_outfit_ref_is_disabled(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            face = root / "reference_face_faceonly.jpg"
+            face.write_bytes(b"face")
+
+            app = PortraitGalleryApp.__new__(PortraitGalleryApp)
+            app.config = {"image_gen": {"metadata_size": "1536x2048"}}
+            app._photo_job_schedule_meta = {}
+            app._slot_key_for_schedule_time = lambda _value: ("", "", "")
+            app._is_photo_quiet_now = lambda: False
+            app._today_schedule_entry = lambda: {
+                "date": "2026-08-31",
+                "outfit_style": "自定义",
+                "outfit_reference_disabled": True,
+                "outfit_reference_disabled_reason": "manual_outfit_edit",
+            }
+            app._select_reference_for_generation = AsyncMock(return_value={})
+            app.web_server = SimpleNamespace(
+                _preferred_xiaohongshu_identity_reference=lambda _current="": str(face),
+            )
+            app.image_gen = SimpleNamespace(
+                python_executable=sys.executable,
+                generate_script="/tmp/generate.py",
+                script_dir="/tmp",
+                build_env=lambda: {},
+            )
+            completed = SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with patch.object(main_module.subprocess, "run", return_value=completed) as run:
+                result = await app.photo_job("noon")
+
+            self.assertTrue(result)
+            command = run.call_args.args[0]
+            self.assertEqual(str(face), command[command.index("--ref-image") + 1])
+            self.assertNotIn("--ref-images", command)
+            self.assertNotIn("--xiaohongshu-outfit-reference", command)
+            self.assertNotIn("--no-auto-style", command)
+            app._select_reference_for_generation.assert_not_awaited()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,10 +13,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
-import requests
+import aiohttp
+import logging
 
 from settings import builtin_reference_map, llm_choice_text, llm_request_config, llm_temperature_param_error
 from store import LockedJsonDictStore
+
+logger = logging.getLogger(__name__)
 
 REFERENCE_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 
@@ -332,7 +335,7 @@ def _extract_json_object(text: str) -> dict:
         return {}
 
 
-def _post_llm(config: dict, data_dir: str, messages: list[dict], max_tokens: int = 500, temperature: float = 0.2) -> str:
+async def _post_llm(config: dict, data_dir: str, messages: list[dict], max_tokens: int = 500, temperature: float = 0.2) -> str:
     req = llm_request_config(config, data_dir)
     chat_url = req.get("chat_url", "")
     models = req.get("models", [])
@@ -341,38 +344,51 @@ def _post_llm(config: dict, data_dir: str, messages: list[dict], max_tokens: int
     headers = {"Content-Type": "application/json"}
     if req.get("api_key"):
         headers["Authorization"] = f"Bearer {req['api_key']}"
-    for model in models:
-        try:
-            payload = {
-                "model": model,
-                "messages": messages,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-            }
-            resp = requests.post(chat_url, headers=headers, json=payload, timeout=45)
-            if resp.status_code == 400:
-                try:
-                    body = resp.json()
-                except Exception:
-                    body = resp.text
-                if llm_temperature_param_error(body):
-                    payload.pop("temperature", None)
-                    resp = requests.post(chat_url, headers=headers, json=payload, timeout=45)
-            if resp.status_code != 200:
+
+    timeout = aiohttp.ClientTimeout(total=45)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for model in models:
+            try:
+                payload = {
+                    "model": model,
+                    "messages": messages,
+                    "max_tokens": max_tokens,
+                    "temperature": temperature,
+                }
+                async with session.post(chat_url, headers=headers, json=payload) as resp:
+                    if resp.status == 400:
+                        try:
+                            body = await resp.json()
+                        except Exception:
+                            body = await resp.text()
+                        if llm_temperature_param_error(body):
+                            payload.pop("temperature", None)
+                            async with session.post(chat_url, headers=headers, json=payload) as retry_resp:
+                                if retry_resp.status != 200:
+                                    continue
+                                data = await retry_resp.json()
+                                choices = data.get("choices") if isinstance(data, dict) else []
+                                if choices:
+                                    content = llm_choice_text(choices[0])
+                                    if content:
+                                        return content
+                            continue
+                    if resp.status != 200:
+                        continue
+                    data = await resp.json()
+                    choices = data.get("choices") if isinstance(data, dict) else []
+                    if not choices:
+                        continue
+                    content = llm_choice_text(choices[0])
+                    if content:
+                        return content
+            except Exception as e:
+                logger.warning("参考图选择 LLM 调用失败: model=%s error=%s", model, str(e))
                 continue
-            data = resp.json()
-            choices = data.get("choices") if isinstance(data, dict) else []
-            if not choices:
-                continue
-            content = llm_choice_text(choices[0])
-            if content:
-                return content
-        except Exception:
-            continue
     return ""
 
 
-def analyze_reference_image(config: dict, data_dir: str, image_path: str, fallback_label: str = "自定义上传") -> dict:
+async def analyze_reference_image(config: dict, data_dir: str, image_path: str, fallback_label: str = "自定义上传") -> dict:
     try:
         with open(image_path, "rb") as f:
             image_b64 = base64.b64encode(f.read()).decode("ascii")
@@ -389,7 +405,7 @@ def analyze_reference_image(config: dict, data_dir: str, image_path: str, fallba
         "label_cn (short Chinese label), prompt_en (one English sentence, 35-80 words), "
         "tags (6-12 short Chinese or English tags), usage (face/style/outfit/wardrobe)."
     )
-    content = _post_llm(
+    content = await _post_llm(
         config,
         data_dir,
         [
@@ -421,7 +437,7 @@ def analyze_reference_image(config: dict, data_dir: str, image_path: str, fallba
     }
 
 
-def analyze_image_outfit(config: dict, data_dir: str, image_path: str) -> dict:
+async def analyze_image_outfit(config: dict, data_dir: str, image_path: str) -> dict:
     """Recognize only the visible outfit in one gallery image."""
     try:
         with open(image_path, "rb") as file_obj:
@@ -434,7 +450,7 @@ def analyze_image_outfit(config: dict, data_dir: str, image_path: str) -> dict:
         }
 
     mime = mimetypes.guess_type(image_path)[0] or "image/png"
-    content = _post_llm(
+    content = await _post_llm(
         config,
         data_dir,
         [
@@ -499,7 +515,7 @@ def _score_profile(context: str, profile: dict) -> int:
     return score
 
 
-def select_reference_profile(
+async def select_reference_profile(
     config: dict,
     data_dir: str,
     context: str,
@@ -526,7 +542,7 @@ def select_reference_profile(
         "If none clearly match, return an empty reference_id so the app can randomly choose one. "
         "Return only JSON: {\"reference_id\":\"...\", \"reason\":\"...\"}."
     )
-    content = _post_llm(
+    content = await _post_llm(
         config,
         data_dir,
         [

@@ -348,6 +348,10 @@ class VideoGenerationEndpointTest(unittest.IsolatedAsyncioTestCase):
 
 
 class VideoGenerationHelpersTest(unittest.TestCase):
+    def test_grok_api_duration_preserves_five_second_preset(self):
+        self.assertEqual(5, GalleryServer._grok_api_duration(5))
+        self.assertEqual(15, GalleryServer._grok_api_duration(15))
+
     def test_grok_video_settings_follow_environment_local_dotenv_default_priority(self):
         server = GalleryServer.__new__(GalleryServer)
         dotenv_values = {

@@ -33,6 +33,93 @@ class ScheduleDiversityTest(unittest.TestCase):
             self.assertIn("聊天人设中的年龄", prompt)
             self.assertIn("服装必须完整、不透视", prompt)
 
+    def test_recent_full_outfit_repeat_is_a_hard_error_for_seven_days(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, "schedule_data.json").write_text(json.dumps({
+                "2026-08-15": {
+                    "date": "2026-08-15",
+                    "status": "ok",
+                    "outfit_style": "清新风",
+                    "outfit": (
+                        "穿搭：白色宽松长袖衬衫，白色高腰打褶阔腿裤，"
+                        "黑色细腰带，米白宽檐帽，白色平底鞋"
+                    ),
+                    "outfit_keywords": (
+                        "white loose button shirt, white high-waisted pleated wide-leg trousers, "
+                        "thin black belt, cream wide-brim hat, white flat shoes"
+                    ),
+                    "schedule": "08:20 在花市挑选鲜花",
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+            scheduler = self.make_scheduler(tmpdir)
+            candidate = {
+                "outfit": (
+                    "穿搭：白色宽松长袖衬衫，白色高腰打褶阔腿西裤，"
+                    "黑色细腰带，米白宽檐帽，白色平底皮鞋"
+                ),
+                "outfit_keywords": (
+                    "white loose button shirt, white high-waisted pleated wide-leg trousers, "
+                    "thin black belt, cream wide-brim hat, white flat shoes"
+                ),
+            }
+
+            error = scheduler._recent_outfit_similarity_error(
+                candidate,
+                date(2026, 8, 18),
+                days=7,
+            )
+
+        self.assertIn("2026-08-15", error)
+        self.assertIn("整套穿搭", error)
+
+    def test_distinct_recent_outfit_passes_full_outfit_hard_check(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, "schedule_data.json").write_text(json.dumps({
+                "2026-08-15": {
+                    "date": "2026-08-15",
+                    "status": "ok",
+                    "outfit": "穿搭：白色衬衫，白色阔腿裤，黑色腰带",
+                    "outfit_keywords": "white shirt, white wide-leg trousers, black belt",
+                    "schedule": "08:20 在花市挑选鲜花",
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+            scheduler = self.make_scheduler(tmpdir)
+
+            error = scheduler._recent_outfit_similarity_error(
+                {
+                    "outfit": "穿搭：深蓝牛仔短外套，红色百褶长裙，棕色短靴",
+                    "outfit_keywords": "indigo denim jacket, red pleated maxi skirt, brown ankle boots",
+                },
+                date(2026, 8, 18),
+                days=7,
+            )
+
+        self.assertEqual("", error)
+
+    def test_single_shared_garment_does_not_count_as_full_outfit_repeat(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, "schedule_data.json").write_text(json.dumps({
+                "2026-08-16": {
+                    "date": "2026-08-16",
+                    "status": "ok",
+                    "outfit": "穿搭：深蓝牛仔短外套，深蓝牛仔短裙，白色运动鞋",
+                    "outfit_keywords": "indigo denim jacket, indigo denim skirt, white sneakers",
+                    "schedule": "08:20 在街区散步",
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+            scheduler = self.make_scheduler(tmpdir)
+
+            error = scheduler._recent_outfit_similarity_error(
+                {
+                    "outfit": "穿搭：粉色露肩上衣，白色层叠短裙，银色高跟鞋",
+                    "outfit_keywords": "pink off-shoulder top, white tiered skirt, silver heels",
+                },
+                date(2026, 8, 21),
+                days=7,
+            )
+
+        self.assertEqual("", error)
+
     def test_llm_sends_xiaohongshu_reference_as_multimodal_content(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             scheduler = self.make_scheduler(tmpdir)
@@ -662,8 +749,13 @@ class ScheduleDiversityTest(unittest.TestCase):
                 patch.object(
                     scheduler,
                     "_disliked_outfit_similarity_error",
-                    return_value="与不喜欢的旧穿搭相似",
+                    return_value="",
                 ),
+                patch.object(
+                    scheduler,
+                    "_recent_outfit_similarity_error",
+                    return_value="与最近七天已展示的整套穿搭高度相似",
+                ) as recent_outfit_note,
                 patch.object(
                     scheduler,
                     "_schedule_diversity_error",
@@ -678,6 +770,7 @@ class ScheduleDiversityTest(unittest.TestCase):
                 entry = asyncio.run(
                     scheduler.generate_today(
                         outfit_reference_path=str(outfit_reference),
+                        outfit_reference_selection_source="manual",
                         xiaohongshu_search_query="夏季清新通勤穿搭",
                     )
                 )
@@ -688,6 +781,7 @@ class ScheduleDiversityTest(unittest.TestCase):
         self.assertEqual(2, call_llm.await_count)
         diversity_note.assert_not_called()
         accessory_note.assert_called_once()
+        recent_outfit_note.assert_called_once()
         generation_call = call_llm.await_args_list[0]
         review_call = call_llm.await_args_list[1]
         self.assertEqual(str(outfit_reference), generation_call.kwargs["image_path"])

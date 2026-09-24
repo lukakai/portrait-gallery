@@ -237,6 +237,44 @@ class PhotoDeliveryRetryTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("failed", entry.get("delivery_status"))
             self.assertEqual("delivery_interrupted_by_restart", entry.get("delivery_error"))
 
+    async def test_startup_recovery_repairs_existing_failed_gallery_entry(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app = self._make_app(Path(tmpdir))
+            image_path = self._seed_image(app, "recovered.png", "15:12")
+            ImageMetadataStore(app.data_dir).save({
+                image_path.name: {
+                    "source": "cron",
+                    "caption": "元数据里的原图文案",
+                    "delivery_status": "failed",
+                    "delivery_error": "delivery_interrupted_before_send",
+                },
+            })
+            ScheduleStore(app.data_dir).update(lambda data: {
+                **data,
+                image_path.name: {
+                    **data[image_path.name],
+                    "caption": "",
+                    "delivery_status": "failed",
+                    "delivery_error": "delivery_interrupted_before_send",
+                },
+            })
+            slot_key = f"{app._today().isoformat()} 15:12"
+            app._failed_photo_jobs[slot_key] = {
+                "theme": "noon",
+                "time": "15:12",
+                "activity": "测试活动",
+                "error": "gallery sync crashed",
+            }
+
+            app._recover_orphaned_generated_photos()
+
+            recovered = app._failed_photo_jobs[slot_key]
+            self.assertEqual("delivery_failed", recovered.get("reason"))
+            self.assertEqual(image_path.name, recovered.get("image_filename"))
+            self.assertEqual(str(image_path), recovered.get("image_path"))
+            self.assertEqual("元数据里的原图文案", recovered.get("caption"))
+            self.assertEqual("delivery_interrupted_before_send", recovered.get("error"))
+
     async def test_photo_job_counters_do_not_double_count_delivery_failure(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

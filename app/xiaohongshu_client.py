@@ -9,6 +9,7 @@ import math
 import os
 import re
 import socket
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlparse
@@ -17,6 +18,7 @@ import aiohttp
 
 
 DEFAULT_BASE_URL = "http://127.0.0.1:18060"
+DEFAULT_BROWSER_CONTROL_URL = "http://127.0.0.1:9222"
 MCP_BINARY_NAMES = (
     "xiaohongshu-mcp-darwin-arm64",
     "xiaohongshu-mcp-darwin-amd64",
@@ -33,6 +35,8 @@ DEFAULT_SEARCH_RESULTS = 30
 MAX_SEARCH_RESULTS = 50
 SEARCH_ATTEMPT_TIMEOUT_SECONDS = 20
 SEARCH_MAX_ATTEMPTS = 2
+BROWSER_CONTROL_READY_TTL_SECONDS = 2
+BROWSER_CONTROL_FAILURE_BACKOFF_SECONDS = 8
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 MAX_REDIRECTS = 3
 TRUSTED_PROXY_SYNTHETIC_NETWORKS = (
@@ -54,6 +58,26 @@ GO_DURATION_UNIT_SECONDS = {
     "µs": 0.000001,
     "ns": 0.000000001,
 }
+BROWSER_CONTROL_ERROR_MARKERS = (
+    "browser disconnected",
+    "browser has disconnected",
+    "browser is closed",
+    "browser unavailable",
+    "cdp",
+    "chrome",
+    "devtools",
+    "target closed",
+    "websocket",
+    "connection refused",
+    "浏览器",
+)
+LOGIN_REQUIRED_MARKERS = (
+    "未登录",
+    "请先登录",
+    "login required",
+    "not logged in",
+    "please log in",
+)
 
 
 def _timeout_seconds(value: Any) -> int:
@@ -104,11 +128,18 @@ class XiaohongshuClient:
         base_url: str | None = None,
         binary_path: str | None = None,
         workdir: str | None = None,
+        browser_control_url: str | None = None,
         *,
         allowed_image_hosts: tuple[str, ...] = DEFAULT_IMAGE_HOST_SUFFIXES,
         allow_private_image_hosts: bool = False,
     ):
         self.base_url = (base_url or os.environ.get("XHS_MCP_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
+        configured_browser_url = (
+            browser_control_url
+            if browser_control_url is not None
+            else os.environ.get("XHS_BROWSER_CONTROL_URL", DEFAULT_BROWSER_CONTROL_URL)
+        )
+        self.browser_control_url = str(configured_browser_url or "").strip().rstrip("/")
         self.workdir = str(workdir or os.environ.get("XHS_MCP_WORKDIR") or "").strip()
         configured_binary = str(binary_path or os.environ.get("XHS_MCP_BINARY") or "").strip()
         self.binary_path = configured_binary or self._discover_binary(self.workdir)
@@ -117,7 +148,11 @@ class XiaohongshuClient:
         self._process: asyncio.subprocess.Process | None = None
         self._service_log = None
         self._start_lock = asyncio.Lock()
+        self._browser_control_cache: dict[str, Any] | None = None
+        self._browser_control_next_probe_at = 0.0
         self._validate_loopback_base_url(self.base_url)
+        if self.browser_control_url:
+            self._validate_loopback_base_url(self.browser_control_url)
 
     @staticmethod
     def _discover_binary(workdir: str) -> str:
@@ -163,6 +198,83 @@ class XiaohongshuClient:
                     return response.status == 200
         except (aiohttp.ClientError, asyncio.TimeoutError):
             return False
+
+    async def _browser_control_status(self, *, force: bool = False) -> dict:
+        """Probe the dedicated browser endpoint with a short failure backoff."""
+        if not self.browser_control_url:
+            return {
+                "configured": False,
+                "ready": None,
+                "state": "not_configured",
+                "version": "",
+            }
+        now = time.monotonic()
+        if (
+            not force
+            and self._browser_control_cache is not None
+            and now < self._browser_control_next_probe_at
+        ):
+            return dict(self._browser_control_cache)
+
+        status = {
+            "configured": True,
+            "ready": False,
+            "state": "unavailable",
+            "version": "",
+        }
+        timeout = aiohttp.ClientTimeout(total=2, connect=1)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(f"{self.browser_control_url}/json/version") as response:
+                    payload = await response.json(content_type=None)
+            browser_version = str(payload.get("Browser") or "").strip() if isinstance(payload, dict) else ""
+            websocket_url = str(payload.get("webSocketDebuggerUrl") or "").strip() if isinstance(payload, dict) else ""
+            if response.status == 200 and browser_version and websocket_url:
+                status.update({
+                    "ready": True,
+                    "state": "ready",
+                    "version": browser_version,
+                })
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            pass
+
+        self._browser_control_cache = status
+        cache_seconds = (
+            BROWSER_CONTROL_READY_TTL_SECONDS
+            if status["ready"]
+            else BROWSER_CONTROL_FAILURE_BACKOFF_SECONDS
+        )
+        self._browser_control_next_probe_at = now + cache_seconds
+        return dict(status)
+
+    def _remember_browser_control_failure(self) -> None:
+        self._browser_control_cache = {
+            "configured": True,
+            "ready": False,
+            "state": "unavailable",
+            "version": "",
+        }
+        self._browser_control_next_probe_at = (
+            time.monotonic() + BROWSER_CONTROL_FAILURE_BACKOFF_SECONDS
+        )
+
+    async def _ensure_browser_control(self) -> None:
+        browser = await self._browser_control_status()
+        if browser["configured"] and not browser["ready"]:
+            raise XiaohongshuError(
+                "browser_control_unavailable",
+                "小红书专用浏览器未连接，请等待浏览器恢复后重试。",
+                status=503,
+            )
+
+    @staticmethod
+    def _classify_upstream_error(message: str) -> tuple[str, int]:
+        lowered = str(message or "").casefold()
+        if any(marker in lowered for marker in BROWSER_CONTROL_ERROR_MARKERS):
+            return "browser_control_unavailable", 503
+        if any(marker in lowered for marker in LOGIN_REQUIRED_MARKERS):
+            return "login_required", 401
+        return "upstream_error", 502
 
     async def ensure_service(self) -> None:
         if await self._health():
@@ -239,6 +351,7 @@ class XiaohongshuClient:
         json_body: dict | None = None,
         timeout_seconds: int = 90,
     ) -> dict:
+        await self._ensure_browser_control()
         await self.ensure_service()
         timeout = aiohttp.ClientTimeout(total=timeout_seconds, connect=10)
         try:
@@ -256,9 +369,9 @@ class XiaohongshuClient:
 
         if response.status >= 400 or not isinstance(payload, dict) or payload.get("success") is not True:
             message = str(payload.get("error") or payload.get("message") or "小红书请求失败") if isinstance(payload, dict) else "小红书请求失败"
-            lowered = message.lower()
-            code = "login_required" if "未登录" in message or "login" in lowered else "upstream_error"
-            status = 401 if code == "login_required" else 502
+            code, status = self._classify_upstream_error(message)
+            if code == "browser_control_unavailable":
+                self._remember_browser_control_failure()
             raise XiaohongshuError(code, message, status=status)
         data = payload.get("data")
         return data if isinstance(data, dict) else {}
@@ -271,6 +384,13 @@ class XiaohongshuClient:
     ) -> dict:
         """Return service readiness and, when requested, the account login state."""
         running = await self._health()
+        browser = await self._browser_control_status()
+        browser_fields = {
+            "browser_control_configured": browser["configured"],
+            "browser_control_ready": browser["ready"],
+            "browser_control_state": browser["state"],
+            "browser_version": browser["version"],
+        }
         service_state = "ready" if running else self._service_state_when_unhealthy()
         if start_service and not running:
             try:
@@ -286,6 +406,7 @@ class XiaohongshuClient:
                     "service_state": "error",
                     "error": exc.code,
                     "message": exc.message,
+                    **browser_fields,
                 }
         if not running:
             return {
@@ -294,6 +415,18 @@ class XiaohongshuClient:
                 "is_logged_in": False,
                 "login_state": "unknown",
                 "service_state": service_state,
+                **browser_fields,
+            }
+        if browser["configured"] and not browser["ready"]:
+            return {
+                "configured": self.configured or running,
+                "service_running": True,
+                "is_logged_in": None,
+                "login_state": "unknown",
+                "service_state": "ready",
+                "error": "browser_control_unavailable",
+                "message": "小红书专用浏览器未连接，请等待浏览器恢复后重试。",
+                **browser_fields,
             }
         if not check_login:
             return {
@@ -302,6 +435,7 @@ class XiaohongshuClient:
                 "is_logged_in": None,
                 "login_state": "unknown",
                 "service_state": "ready",
+                **browser_fields,
             }
         try:
             data = await self._request("GET", "/api/v1/login/status", timeout_seconds=45)
@@ -314,6 +448,7 @@ class XiaohongshuClient:
                 "service_state": "ready",
                 "error": exc.code,
                 "message": exc.message,
+                **browser_fields,
             }
         return {
             "configured": self.configured or running,
@@ -322,6 +457,7 @@ class XiaohongshuClient:
             "login_state": "logged_in" if data.get("is_logged_in") else "logged_out",
             "service_state": "ready",
             "username": str(data.get("username") or "").strip(),
+            **browser_fields,
         }
 
     async def login_qrcode(self) -> dict:

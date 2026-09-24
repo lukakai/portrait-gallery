@@ -8451,6 +8451,15 @@ textarea:focus-visible,
           </div>
           <div class="sk-engine-grid">
             <div class="sk-field">
+              <label for="skGptModel">默认生图模型</label>
+              <select id="skGptModel" disabled>
+                <option value="">加载中...</option>
+              </select>
+              <div class="sk-desc">定时生图和未单独指定模型的任务使用此选项；保存后从下一次生图生效。</div>
+              <div class="sk-status" id="skGptModelStatus">加载中...</div>
+              <button type="button" class="sk-llm-test-btn" id="skGptModelSave" onclick="saveDefaultImageModel()">保存模型</button>
+            </div>
+            <div class="sk-field">
               <label for="skGptBaseUrl">Base URL</label>
               <div class="sk-desc">OpenAI 兼容地址，填到 /v1 即可</div>
               <input type="text" id="skGptBaseUrl" placeholder="必填：填写 GPT Image /v1 地址">
@@ -11521,11 +11530,12 @@ function renderCharacterImageModelOptions(models = [], currentModel = "", defaul
   if (!select) return;
   const saved = select.value;
   const ordered = [];
-  [currentModel, defaultModel, "gpt-image-2", "agnes-image-2.1-flash", ...models].forEach(model => {
+  [currentModel, defaultModel, ...CUSTOM_IMAGE_MODEL_FALLBACKS, "agnes-image-2.1-flash", ...models].forEach(model => {
     model = normalizeCustomImageModel(model);
     if (model && !ordered.includes(model)) ordered.push(model);
   });
-  select.innerHTML = `<option value="">${toolEscapeHtml(defaultModel ? `默认模型（${defaultModel}）` : "默认模型")}</option>`;
+  const effectiveDefault = currentModel || defaultModel;
+  select.innerHTML = `<option value="">${toolEscapeHtml(effectiveDefault ? `默认模型（${effectiveDefault}）` : "默认模型")}</option>`;
   ordered.forEach(model => {
     const opt = document.createElement("option");
     opt.value = model;
@@ -15750,9 +15760,15 @@ window.addEventListener("resize", () => {
 	  if (!text) return "";
 	  const stops = (stopLabels || []).filter(x => x !== label).map(wardrobeEscapeRegExp).join("|");
 	  const stopPattern = stops ? `(?=\\s*(?:${stops})\\s*[：:]|$)` : "$";
-	  const re = new RegExp(`${wardrobeEscapeRegExp(label)}\\s*[：:]\\s*([\\s\\S]*?)${stopPattern}`, "i");
-	  const match = text.match(re);
-	  return normalizeWardrobeText(match ? match[1] : "");
+	  const re = new RegExp(`${wardrobeEscapeRegExp(label)}\\s*[：:]\\s*([\\s\\S]*?)${stopPattern}`, "gi");
+	  let best = "";
+	  let match;
+	  while ((match = re.exec(text)) !== null) {
+	    const candidate = normalizeWardrobeText(match[1]);
+	    if (candidate.length >= best.length) best = candidate;
+	    if (re.lastIndex === match.index) re.lastIndex += 1;
+	  }
+	  return best;
 	}
 	function parseWardrobeOutfitSections(entry) {
 	  entry = entry || {};
@@ -15784,6 +15800,9 @@ window.addEventListener("resize", () => {
 	function favoriteOutfitPayloadFromGalleryEntry(entry, favorite) {
 	  entry = entry || {};
 	  const outfit = parseWardrobeOutfitSections(entry);
+	  const selectedReference = entry.selected_reference && typeof entry.selected_reference === "object"
+	    ? entry.selected_reference
+	    : {};
 	  const payloadOutfit = {};
 	  ["风格", "发型", "穿搭"].forEach(function(key) {
 	    if (outfit[key]) payloadOutfit[key] = outfit[key];
@@ -15796,6 +15815,9 @@ window.addEventListener("resize", () => {
 	    base_style: entry.base_style || "",
 	    outfit: payloadOutfit,
 	    outfit_keywords: entry.outfit_keywords || "",
+	    source_image_filename: entry.image_filename || entry.filename || "",
+	    source_reference_filename: selectedReference.filename || "",
+	    source_reference_source: selectedReference.source || "",
 	    favorite: favorite !== false
 	  };
 	}
@@ -16257,7 +16279,7 @@ const DEFAULT_STYLE_REF_FALLBACKS = [
     builtin: true
   }
 ];
-const CUSTOM_IMAGE_MODEL_FALLBACKS = ["gpt-image-2"];
+const CUSTOM_IMAGE_MODEL_FALLBACKS = ["gpt-image-2", "gpt-image-2.5-sunburst", "gpt-image-2.5-flare"];
 let customImageModelsLoaded = false;
 let customImageDefaultModel = "";
 
@@ -16395,7 +16417,7 @@ function renderCustomImageModels(models, currentModel, defaultModel) {
   const select = document.getElementById("cgModelSelect");
   if (!select) return;
   const savedModel = normalizeCustomImageModel(readCustomGenState().model || select.value);
-  customImageDefaultModel = normalizeCustomImageModel(defaultModel || currentModel || customImageDefaultModel);
+  customImageDefaultModel = normalizeCustomImageModel(currentModel || defaultModel || customImageDefaultModel);
   const ordered = [];
   [currentModel, defaultModel, ...CUSTOM_IMAGE_MODEL_FALLBACKS, ...(Array.isArray(models) ? models : [])].forEach(model => {
     model = normalizeCustomImageModel(model);
@@ -17963,6 +17985,16 @@ async function loadXiaohongshuStatus(
       }
       return false;
     }
+    if (
+      data.error === "browser_control_unavailable"
+      || (data.browser_control_configured === true && data.browser_control_ready === false)
+    ) {
+      setXiaohongshuLoginState("offline", "专用浏览器未连接");
+      if (message) {
+        message.textContent = data.message || "正在等待小红书专用浏览器恢复";
+      }
+      return false;
+    }
     if (!response.ok || data.error) {
       setXiaohongshuLoginState(
         "offline",
@@ -17977,7 +18009,9 @@ async function loadXiaohongshuStatus(
         if (message) {
           message.textContent = refreshLoginState
             ? "正在后台确认登录状态"
-            : "点击“检测状态”确认登录状态";
+            : (data.browser_version
+              ? `专用浏览器已连接 · ${data.browser_version}`
+              : "点击“检测状态”确认登录状态");
         }
       } else {
         setXiaohongshuLoginState("offline", "服务未启动");
@@ -18968,16 +19002,55 @@ async function saveScheduleForbiddenDialog() {
   }
 }
 
+async function saveDefaultImageModel() {
+  const select = document.getElementById("skGptModel");
+  if (select.disabled || !select.value) return;
+  const button = document.getElementById("skGptModelSave");
+  button.disabled = true;
+  try {
+    const response = await fetch(`${API}/api/config/keys`, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({gpt_model: select.value})
+    });
+    const data = await response.json();
+    if (!response.ok || !data.success) throw new Error(data.message || data.error || "保存失败");
+    document.getElementById("skGptModelStatus").textContent = "当前：" + select.value;
+    customImageModelsLoaded = false;
+    characterModelsLoaded = false;
+    await Promise.all([loadCustomImageModels(), loadCharacterImageModels()]);
+    showToast("✅ 默认生图模型已保存，下一次生图生效");
+  } catch (error) {
+    showToast("❌ " + error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function loadSettingsStatus() {
   try {
     // 并行获取配置和模型列表
-    const [configRes, modelsRes] = await Promise.all([
+    const [configRes, modelsRes, imageModelsData] = await Promise.all([
       fetch(`${API}/api/config/keys`),
-      fetch(`${API}/api/models`)
+      fetch(`${API}/api/models`),
+      fetch(`${API}/api/image-models`).then(res => res.ok ? res.json() : {}).catch(() => ({}))
     ]);
     const data = await configRes.json();
     const modelsData = await modelsRes.json();
     settingsSnapshot = data;
+    const imageModelSelect = document.getElementById("skGptModel");
+    const currentImageModel = data.gpt_model || imageModelsData.current_model || data.gpt_model_default || "gpt-image-2";
+    const imageModels = [...new Set([currentImageModel, ...CUSTOM_IMAGE_MODEL_FALLBACKS, ...(imageModelsData.models || [])])];
+    const modelLabels = {
+      "gpt-image-2": "GPT Image 2",
+      "gpt-image-2.5-sunburst": "GPT Image 2.5 Sunburst · 精确编辑",
+      "gpt-image-2.5-flare": "GPT Image 2.5 Flare · 快速生图"
+    };
+    imageModelSelect.replaceChildren();
+    imageModels.forEach(model => imageModelSelect.add(new Option(modelLabels[model] || model, model)));
+    imageModelSelect.value = currentImageModel;
+    imageModelSelect.disabled = false;
+    document.getElementById("skGptModelStatus").textContent = "当前：" + currentImageModel;
     applyDisplayConfig(data);
     setPushChannel(data.push_channel || "wechat");
 
@@ -19669,6 +19742,8 @@ async function saveSettings() {
     body.gitee_url = giteeUrl;
     if (gptKey) body.gpt_key = gptKey;
     body.gpt_base_url = gptBaseUrl;
+    const imageModelSelect = document.getElementById("skGptModel");
+    if (!imageModelSelect.disabled) body.gpt_model = imageModelSelect.value;
     body.gpt_image_endpoints = collectGptEndpoints();
     body.cpa_url = cpaUrl;
     if (cpaKey) body.cpa_key = cpaKey;
@@ -19707,6 +19782,9 @@ async function saveSettings() {
     if (data.success) {
       showToast("✅ 设置已保存");
       closeSettings();
+      customImageModelsLoaded = false;
+      characterModelsLoaded = false;
+      await Promise.all([loadCustomImageModels(), loadCharacterImageModels()]);
       await loadDisplayConfig();
       await loadGallery();
     } else {
@@ -20867,9 +20945,13 @@ function loadScheduleEggData(options) {
     // ===== 日程时间线（带 theme 徽章 + 状态标记）=====
     var schedule = detail.schedule || [];
     var scheduleTimeMap = {};
+    var currentScheduleTimes = {};
     for (var sm = 0; sm < schedule.length; sm++) {
       var scheduleMapTime = extractClockTime(schedule[sm].time);
-      if (scheduleMapTime) scheduleTimeMap[scheduleMapTime] = schedule[sm].activity || '';
+      if (scheduleMapTime) {
+        scheduleTimeMap[scheduleMapTime] = schedule[sm].activity || '';
+        currentScheduleTimes[scheduleMapTime] = true;
+      }
     }
     var now = new Date();
     var nowH = now.getHours();
@@ -20910,7 +20992,7 @@ function loadScheduleEggData(options) {
     for (var j = 0; j < photos.length; j++) {
       var p = photos[j];
       var pTime = extractJobTime(p.schedule_time) || extractJobTime(p.time);
-      if (pTime) {
+      if (pTime && currentScheduleTimes[pTime]) {
         photoTimeMap[pTime] = p;
       }
     }
@@ -20919,16 +21001,15 @@ function loadScheduleEggData(options) {
     for (var jj = 0; jj < jobs.length; jj++) {
       var jobForMap = jobs[jj];
       var jobTime = extractJobTime(jobForMap.time) || extractJobTime(jobForMap.run_at);
-      if (jobTime) {
+      if (jobTime && currentScheduleTimes[jobTime]) {
         jobTimeMap[jobTime] = jobForMap;
       }
     }
 
-    // 过滤：今日日程只预览已完成/当前项 + 未来一条；完整队列在“今日生图计划”里展示。
+    // 当前保存的日程是时间线的唯一来源。旧日程的照片/失败任务即使仍在历史
+    // 数据中，也不能把当前日程条目挤掉或重新显示在今天的计划里。
     var visibleSchedule = [];
     var activeScheduleIdx = -1;
-    var nextFutureCandidate = null;
-    var shownFutureSchedule = false;
     for (var i = 0; i < schedule.length; i++) {
       var normalizedTime = extractJobTime(schedule[i].time);
       if (!normalizedTime) continue;
@@ -20938,37 +21019,11 @@ function loadScheduleEggData(options) {
         hasPhoto: !!photoTimeMap[normalizedTime],
         hasJob: !!jobTimeMap[normalizedTime],
       };
-      if (!normalizedItem.hasPhoto && !normalizedItem.hasJob && !isFutureSchedule) continue;
-      var itemPast = isFutureSchedule ? false : isPastOrNow(normalizedTime);
+      var itemPast = isFutureSchedule ? false : (isPastOrNow(normalizedTime) || normalizedItem.hasPhoto);
       normalizedItem.isPast = itemPast || normalizedItem.hasPhoto;
       normalizedItem.isNext = !normalizedItem.isPast;
-      if (normalizedItem.isNext) {
-        if (shownFutureSchedule) continue;
-        shownFutureSchedule = true;
-      }
       visibleSchedule.push(normalizedItem);
       if (activeScheduleIdx < 0 && normalizedItem.isNext) activeScheduleIdx = visibleSchedule.length - 1;
-    }
-    if (!shownFutureSchedule && remainingToday > 0 && activeToday === 0) {
-      for (var nf = 0; nf < schedule.length; nf++) {
-        var futureTime = extractJobTime(schedule[nf].time);
-        if (!futureTime || isPastOrNow(futureTime) || photoTimeMap[futureTime] || jobTimeMap[futureTime]) continue;
-        nextFutureCandidate = {
-          time: futureTime,
-          activity: schedule[nf].activity || '',
-          hasPhoto: false,
-          hasJob: false,
-          isPast: false,
-          isNext: true,
-        };
-        break;
-      }
-      if (nextFutureCandidate) {
-        visibleSchedule.push(nextFutureCandidate);
-        visibleSchedule.sort(function(a, b) { return timeSortValue(a.time) - timeSortValue(b.time); });
-        activeScheduleIdx = visibleSchedule.indexOf(nextFutureCandidate);
-        shownFutureSchedule = true;
-      }
     }
 
     if (visibleSchedule.length > 0) {
@@ -20991,54 +21046,26 @@ function loadScheduleEggData(options) {
       html += '<div class="egg-empty" style="padding:20px 0;font-size:13px;color:#aaa;">还没有生图计划日程哦～</div></div>';
     }
 
-    // 生图计划：待执行项来自真实 job，完成项来自图片记录。
+    // 生图计划以当前日程为骨架，再叠加同一时间的真实任务和照片。
+    // 这样更换日程后，旧时间的历史记录不会继续冒充今天的计划。
     var planItems = [];
     var planSeen = {};
-    for (var ji = 0; ji < jobs.length; ji++) {
-      var job = jobs[ji];
-      var planTime = extractJobTime(job.time) || extractJobTime(job.run_at);
+    for (var si = 0; si < schedule.length; si++) {
+      var scheduleItem = schedule[si];
+      var planTime = extractJobTime(scheduleItem.time);
       if (!planTime || planSeen[planTime]) continue;
       planSeen[planTime] = true;
+      var matchingJob = jobTimeMap[planTime] || null;
+      var matchingPhoto = photoTimeMap[planTime] || null;
+      var planPast = !isFutureSchedule && isPastOrNow(planTime);
       planItems.push({
         time: planTime,
-        activity: scheduleTimeMap[planTime] || job.activity || '',
-        theme: job.theme || inferTheme(planTime),
-        status: job.status || 'scheduled',
-        photo: photoTimeMap[planTime] || null,
-        job: job,
+        activity: scheduleItem.activity || '',
+        theme: (matchingJob && matchingJob.theme) || inferTheme(planTime),
+        status: matchingPhoto ? 'done' : (matchingJob ? (matchingJob.status || 'scheduled') : (planPast ? 'missed' : 'scheduled')),
+        photo: matchingPhoto,
+        job: matchingJob,
       });
-    }
-    for (var pj = 0; pj < photos.length; pj++) {
-      var photo = photos[pj];
-      var photoJobTime = extractJobTime(photo.schedule_time) || extractJobTime(photo.time);
-      if (!photoJobTime || planSeen[photoJobTime]) continue;
-      planSeen[photoJobTime] = true;
-      planItems.push({
-        time: photoJobTime,
-        activity: scheduleTimeMap[photoJobTime] || extractJobActivity(photo.schedule_time),
-        theme: inferTheme(photoJobTime),
-        status: 'done',
-        photo: photo,
-      });
-    }
-
-    // 明日尚未启动 APScheduler 任务，也不会有今日照片可复用；
-    // 预告仍应根据明日已生成的日程展示完整待执行列表。
-    if (isFutureSchedule) {
-      for (var futurePlanIndex = 0; futurePlanIndex < schedule.length; futurePlanIndex++) {
-        var futureScheduleItem = schedule[futurePlanIndex];
-        var futurePlanTime = extractJobTime(futureScheduleItem.time);
-        if (!futurePlanTime || planSeen[futurePlanTime]) continue;
-        planSeen[futurePlanTime] = true;
-        planItems.push({
-          time: futurePlanTime,
-          activity: futureScheduleItem.activity || '',
-          theme: inferTheme(futurePlanTime),
-          status: 'scheduled',
-          photo: null,
-          job: null,
-        });
-      }
     }
     planItems.sort(function(a, b) { return timeSortValue(a.time) - timeSortValue(b.time); });
 

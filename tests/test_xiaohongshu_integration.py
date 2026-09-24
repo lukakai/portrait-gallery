@@ -21,6 +21,15 @@ from store import ScheduleStore  # noqa: E402
 
 
 class XiaohongshuClientTest(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _ready_browser_status():
+        return {
+            "configured": True,
+            "ready": True,
+            "state": "ready",
+            "version": "Chrome/152.0.7977.82",
+        }
+
     def test_binary_is_discovered_from_runtime_workdir(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             binary = Path(tmpdir) / "xiaohongshu-mcp-darwin-arm64"
@@ -58,12 +67,15 @@ class XiaohongshuClientTest(unittest.IsolatedAsyncioTestCase):
     async def test_status_probe_reports_service_readiness_without_login_request(self):
         client = XiaohongshuClient()
         client._health = AsyncMock(return_value=True)
+        client._browser_control_status = AsyncMock(return_value=self._ready_browser_status())
         client._request = AsyncMock()
 
         payload = await client.status(start_service=False, check_login=False)
 
         self.assertTrue(payload["service_running"])
         self.assertEqual("ready", payload["service_state"])
+        self.assertTrue(payload["browser_control_ready"])
+        self.assertEqual("Chrome/152.0.7977.82", payload["browser_version"])
         self.assertIsNone(payload["is_logged_in"])
         self.assertEqual("unknown", payload["login_state"])
         client._request.assert_not_awaited()
@@ -73,6 +85,7 @@ class XiaohongshuClientTest(unittest.IsolatedAsyncioTestCase):
         client.binary_path = ""
         client._process = SimpleNamespace(returncode=None)
         client._health = AsyncMock(return_value=False)
+        client._browser_control_status = AsyncMock(return_value=self._ready_browser_status())
         client._request = AsyncMock()
 
         payload = await client.status(start_service=False, check_login=False)
@@ -87,6 +100,7 @@ class XiaohongshuClientTest(unittest.IsolatedAsyncioTestCase):
         client = XiaohongshuClient()
         client.binary_path = ""
         client._health = AsyncMock(return_value=False)
+        client._browser_control_status = AsyncMock(return_value=self._ready_browser_status())
 
         payload = await client.status(start_service=False, check_login=False)
 
@@ -99,6 +113,7 @@ class XiaohongshuClientTest(unittest.IsolatedAsyncioTestCase):
         client.binary_path = ""
         client._process = SimpleNamespace(returncode=1)
         client._health = AsyncMock(return_value=False)
+        client._browser_control_status = AsyncMock(return_value=self._ready_browser_status())
 
         payload = await client.status(start_service=False, check_login=False)
 
@@ -109,6 +124,7 @@ class XiaohongshuClientTest(unittest.IsolatedAsyncioTestCase):
     async def test_status_requests_login_state_after_health_probe(self):
         client = XiaohongshuClient()
         client._health = AsyncMock(return_value=True)
+        client._browser_control_status = AsyncMock(return_value=self._ready_browser_status())
         client._request = AsyncMock(return_value={"is_logged_in": True, "username": "测试用户"})
 
         payload = await client.status(start_service=False)
@@ -120,6 +136,39 @@ class XiaohongshuClientTest(unittest.IsolatedAsyncioTestCase):
             "GET",
             "/api/v1/login/status",
             timeout_seconds=45,
+        )
+
+    async def test_status_reports_browser_outage_without_claiming_logged_out(self):
+        client = XiaohongshuClient()
+        client._health = AsyncMock(return_value=True)
+        client._browser_control_status = AsyncMock(return_value={
+            "configured": True,
+            "ready": False,
+            "state": "unavailable",
+            "version": "",
+        })
+        client._request = AsyncMock()
+
+        payload = await client.status(start_service=False)
+
+        self.assertEqual("browser_control_unavailable", payload["error"])
+        self.assertFalse(payload["browser_control_ready"])
+        self.assertIsNone(payload["is_logged_in"])
+        self.assertEqual("unknown", payload["login_state"])
+        client._request.assert_not_awaited()
+
+    def test_upstream_error_classification_keeps_browser_and_login_failures_distinct(self):
+        self.assertEqual(
+            ("browser_control_unavailable", 503),
+            XiaohongshuClient._classify_upstream_error("browser has disconnected"),
+        )
+        self.assertEqual(
+            ("login_required", 401),
+            XiaohongshuClient._classify_upstream_error("请先登录"),
+        )
+        self.assertEqual(
+            ("upstream_error", 502),
+            XiaohongshuClient._classify_upstream_error("login status check failed"),
         )
 
     async def test_search_filters_video_and_incomplete_results(self):
@@ -412,6 +461,9 @@ class XiaohongshuFrontendContractTest(unittest.TestCase):
         self.assertIn('const probe = options?.probe === true', status)
         self.assertIn('data.login_state === "unknown"', status)
         self.assertIn('data.service_state === "starting"', status)
+        self.assertIn('data.error === "browser_control_unavailable"', status)
+        self.assertIn('data.browser_control_ready === false', status)
+        self.assertIn('"专用浏览器未连接"', status)
         self.assertIn('"服务启动中"', status)
         self.assertIn('"登录状态检测失败"', status)
         self.assertIn('"正在后台确认登录状态"', status)
@@ -1150,6 +1202,42 @@ class XiaohongshuApiTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("未登录", payload["last_error"])
             server.xiaohongshu_client.search.assert_not_called()
 
+    async def test_schedule_mode_browser_failure_is_not_reported_as_logged_out(self):
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"GALLERY_PASSWORD": ""}):
+            root = Path(tmpdir)
+            server = self._make_server(root)
+            server._now = lambda: datetime(2026, 7, 30, 10, 0)
+            ScheduleStore(str(root / "data")).save({
+                "2026-07-30": {
+                    "date": "2026-07-30",
+                    "reference_query": "夏季通勤穿搭",
+                }
+            })
+            server.xiaohongshu_client.status = AsyncMock(return_value={
+                "service_running": True,
+                "browser_control_ready": False,
+                "is_logged_in": None,
+                "error": "browser_control_unavailable",
+                "message": "小红书专用浏览器未连接，请等待浏览器恢复后重试。",
+            })
+            server.xiaohongshu_client.search = AsyncMock()
+            client = await self._start_client(server)
+            try:
+                response = await client.post(
+                    "/api/xiaohongshu/schedule-mode",
+                    json={"enabled": True},
+                )
+                payload = await response.json()
+            finally:
+                await client.close()
+
+            self.assertEqual(200, response.status, payload)
+            self.assertTrue(payload["enabled"])
+            self.assertEqual("error", payload["status"])
+            self.assertIn("专用浏览器未连接", payload["last_error"])
+            self.assertNotIn("未登录", payload["last_error"])
+            server.xiaohongshu_client.search.assert_not_called()
+
     async def test_schedule_mode_rejects_unqualified_inner_images_and_never_uses_cover(self):
         with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"GALLERY_PASSWORD": ""}):
             root = Path(tmpdir)
@@ -1716,6 +1804,77 @@ class XiaohongshuApiTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("2026-08-05", result.get("cache_source_date"))
             self.assertEqual(str(old_path), result.get("path"))
             self.assertEqual(2, server.xiaohongshu_client.search.await_count)
+
+    async def test_schedule_cache_records_actual_fallback_use_and_skips_it_for_seven_days(self):
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"GALLERY_PASSWORD": ""}):
+            server = self._make_server(Path(tmpdir))
+            first_path = Path(server.xiaohongshu_reference_dir) / "xhs_schedule_20260801_first.webp"
+            second_path = Path(server.xiaohongshu_reference_dir) / "xhs_schedule_20260802_second.webp"
+            Image.new("RGB", (64, 96), "white").save(first_path)
+            Image.new("RGB", (64, 96), "black").save(second_path)
+
+            def record(path: Path, schedule_date: str) -> dict:
+                return {
+                    "filename": path.name,
+                    "title": "温柔风真人穿搭",
+                    "source": "xiaohongshu",
+                    "scope": "daily_schedule",
+                    "schedule_date": schedule_date,
+                    "query": "温柔风穿搭",
+                    "feed_id": f"feed-{schedule_date}",
+                    "selection_source": "keyword_search",
+                    "visual_validation": {
+                        "is_real_photo": True,
+                        "is_collage": False,
+                        "single_outfit": True,
+                        "clothing_clear": True,
+                    },
+                }
+
+            first = record(first_path, "2026-08-01")
+            second = record(second_path, "2026-08-02")
+            server.xiaohongshu_reference_store.update(lambda records: {
+                **records,
+                first_path.name: first,
+                second_path.name: second,
+            })
+            server.xiaohongshu_schedule_store.update(lambda state: {
+                **state,
+                "enabled": True,
+                "references": {
+                    "2026-08-01": first,
+                    "2026-08-02": second,
+                },
+            })
+            server.xiaohongshu_client.status = AsyncMock(return_value={
+                "configured": True,
+                "service_running": True,
+                "is_logged_in": True,
+            })
+            server.xiaohongshu_client.search = AsyncMock(return_value=[])
+
+            first_result = await server.ensure_xiaohongshu_schedule_reference(
+                "2026-08-10",
+                {"xiaohongshu_search_query": "温柔风穿搭"},
+                timeout_seconds=60,
+            )
+            second_result = await server.ensure_xiaohongshu_schedule_reference(
+                "2026-08-11",
+                {"xiaohongshu_search_query": "温柔风穿搭"},
+                timeout_seconds=60,
+            )
+            state = server.xiaohongshu_schedule_store.load()
+
+            self.assertEqual(first_path.name, first_result.get("filename"))
+            self.assertEqual(second_path.name, second_result.get("filename"))
+            self.assertEqual(
+                ["2026-08-10"],
+                state["fallback_usage"][first_path.name]["used_dates"],
+            )
+            self.assertEqual(
+                ["2026-08-11"],
+                state["fallback_usage"][second_path.name]["used_dates"],
+            )
 
     def test_theme_day_switch_persists(self):
         with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"GALLERY_PASSWORD": ""}):

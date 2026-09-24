@@ -7,10 +7,17 @@ import mimetypes
 import os
 import random
 import re
+import sys
 from datetime import date, timedelta
-from typing import Optional
+from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
+from llm_helpers import model_unavailable, ThemeDayTracker, generate_creative_theme
 from calendar_context import build_day_context
+
+
+# 主题日去重跟踪器实例
+_theme_tracker = ThemeDayTracker(window_days=14)
 from data import DailyEntry
 from keyword_cloud import build_schedule_keyword_prompt_block
 from text_repair import repair_mojibake_text
@@ -26,6 +33,10 @@ from settings import (
     load_schedule_forbidden_keywords,
     service_today,
 )
+
+# 导入时间随机化工具（在项目根目录）
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from schedule_time_randomizer import randomize_schedule_times
 
 logger = logging.getLogger(__name__)
 
@@ -1581,6 +1592,66 @@ class DailyScheduler:
             + "。请更换配饰类别、颜色或图案，不能只换同义说法"
         )
 
+    def _recent_outfit_similarity_error(
+        self,
+        candidate: dict,
+        today: date,
+        *,
+        days: int = 7,
+    ) -> str:
+        """Hard-block a substantially repeated full outfit from visible history."""
+        strongest = None
+        seen = set()
+        for day in self._recent_visible_history_days(today, days=days):
+            date_str = day["date"]
+            for source in day["entries"]:
+                entry = source["entry"]
+                fingerprint = re.sub(
+                    r"\s+",
+                    "",
+                    self._entry_outfit_text(entry),
+                ).casefold()
+                dedupe_key = (date_str, fingerprint)
+                if not fingerprint or dedupe_key in seen:
+                    continue
+                seen.add(dedupe_key)
+                similar, score, shared = self._is_disliked_outfit_similar(
+                    candidate,
+                    entry,
+                )
+                # A single generic category such as "skirt" is not enough to
+                # establish that the full outfit repeats. Sparse extraction can
+                # otherwise inflate containment to 100% and turn a shared white
+                # skirt into a false match between materially different looks.
+                if (
+                    similar
+                    and len(shared["garments"]) >= 2
+                    and (strongest is None or score > strongest[0])
+                ):
+                    strongest = (score, shared, date_str)
+        if strongest is None:
+            return ""
+
+        score, shared, date_str = strongest
+        matched_parts = []
+        if shared["garments"]:
+            matched_parts.append(
+                "单品 " + self._feature_labels(shared["garments"], OUTFIT_GARMENT_LABELS)
+            )
+        if shared["colors"]:
+            matched_parts.append(
+                "配色 " + self._feature_labels(shared["colors"], OUTFIT_COLOR_LABELS)
+            )
+        if shared["silhouettes"]:
+            matched_parts.append(
+                "版型 " + self._feature_labels(shared["silhouettes"], OUTFIT_SILHOUETTE_LABELS)
+            )
+        return (
+            f"与最近 {days} 天已展示的整套穿搭高度相似（{date_str}，相似度 {score:.0%}）："
+            + "；".join(matched_parts[:3])
+            + "。必须更换核心上装/下装组合，并同步改变主配色或版型"
+        )
+
     def _get_schedule_history(self, today: date, days: int = 3) -> str:
         """Return plans and visible photo actions for LLM-led anti-repeat judgment."""
         source_labels = {
@@ -2724,21 +2795,6 @@ class DailyScheduler:
         except (TypeError, ValueError):
             per_model_attempts = 2
 
-        def _model_unavailable(detail: str) -> bool:
-            lower = str(detail or "").lower()
-            return any(
-                marker in lower
-                for marker in (
-                    "model not found",
-                    "model_not_found",
-                    "does not exist",
-                    "not exist",
-                    "no permission",
-                    "permission denied",
-                    "unauthorized",
-                    "forbidden",
-                )
-            )
 
         for model in models:
             base_payload = {
@@ -2766,7 +2822,7 @@ class DailyScheduler:
                     )
                     if resp is not None and resp.status_code == 400:
                         error_body = _response_json(resp)
-                        if _model_unavailable(_response_error(resp)):
+                        if model_unavailable(_response_error(resp)):
                             logger.error(
                                 "LLM model unavailable: model=%s, detail=%s",
                                 model,
@@ -3996,7 +4052,33 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
 
     @classmethod
     def random_theme_day(cls) -> str:
-        return random.choice(THEME_DAY_POOL)
+        """从主题池中随机选择一个主题（避免短期重复）- 兜底方法"""
+        return _theme_tracker.select_random_theme(THEME_DAY_POOL)
+
+    async def generate_random_theme_day(self) -> str:
+        """让 LLM 生成全新的创意主题（推荐使用此方法）"""
+        recent = _theme_tracker.get_recent_themes(days=30)
+
+        async def llm_caller(prompt: str, model: Optional[str], temperature: float, max_tokens: int) -> str:
+            """适配器：将 generate_creative_theme 的调用转换为 _call_llm 格式"""
+            resp = await self._call_llm(
+                prompt=prompt,
+                models_override=[model] if model else None,
+                temperature=temperature,
+            )
+            return str(resp or "")
+
+        theme = await generate_creative_theme(
+            llm_caller=llm_caller,
+            recent_themes=recent,
+            fallback_pool=THEME_DAY_POOL,
+        )
+        return theme
+
+    @classmethod
+    def record_theme_usage(cls, theme: str, used_date: Optional[date] = None):
+        """记录主题使用（供外部调用）"""
+        _theme_tracker.record_theme(theme, used_date)
 
     @classmethod
     def _theme_day_prompt_block(cls, theme_day: str, theme_description: str = "") -> str:
@@ -4249,6 +4331,7 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
         self,
         *,
         outfit_reference_path: str = "",
+        outfit_reference_selection_source: str = "",
         xiaohongshu_search_query: str = "",
         target_date: Optional[date | str] = None,
         theme_day: str = "",
@@ -4306,6 +4389,9 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
         theme_block = self._theme_day_prompt_block(theme_day, theme_description)
         visual_block = ""
         outfit_reference_path = str(outfit_reference_path or "").strip()
+        outfit_reference_selection_source = str(
+            outfit_reference_selection_source or ""
+        ).strip().lower()
         xiaohongshu_search_query = self._normalize_xiaohongshu_search_query(
             xiaohongshu_search_query
         )
@@ -4323,6 +4409,7 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
                 emergency_prompt + ("\n\n" + theme_block if theme_block else "") + visual_block
             )
         disliked_rejection_feedback = ""
+        recent_outfit_rejection_feedback = ""
         theme_rejection_feedback = ""
         similarity_revision_feedback = ""
         similarity_revision_scope = "full"
@@ -4349,6 +4436,12 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
                     "\n\n【上一候选已被系统拒绝】\n"
                     + disliked_rejection_feedback
                     + "\n这次必须重新设计核心单品组合。"
+                )
+            if recent_outfit_rejection_feedback:
+                current_prompt += (
+                    "\n\n【上一候选与最近七天整套穿搭重复，已被系统拒绝】\n"
+                    + recent_outfit_rejection_feedback
+                    + "\n这次必须更换核心上装和下装组合，并同步改变主配色或版型。"
                 )
             if theme_rejection_feedback:
                 current_prompt += (
@@ -4561,31 +4654,49 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
                 logger.warning("主题日场景连续性不合格 (attempt %s): %s", attempt + 1, theme_scene_error)
                 continue
             candidate_outfit["schedule_details"] = schedule_details
+            recent_outfit_repeat_error = self._recent_outfit_similarity_error(
+                candidate_outfit,
+                today,
+                days=7,
+            )
+            if recent_outfit_repeat_error:
+                if (
+                    outfit_reference_path
+                    and outfit_reference_selection_source == "manual"
+                ):
+                    logger.info(
+                        "用户手动参考图优先，忽略近期穿搭相似度建议 (attempt %s): %s",
+                        attempt + 1,
+                        recent_outfit_repeat_error,
+                    )
+                else:
+                    logger.warning(
+                        "整套穿搭近七天重复，硬拦截 (attempt %s): %s",
+                        attempt + 1,
+                        recent_outfit_repeat_error,
+                    )
+                    if outfit_reference_path:
+                        logger.warning("自动真人参考图本身命中近期重复，停止使用该参考生成日程")
+                        break
+                    recent_outfit_rejection_feedback = recent_outfit_repeat_error
+                    continue
             disliked_similarity_error = self._disliked_outfit_similarity_error(
                 candidate_outfit,
                 disliked_items,
             )
             if disliked_similarity_error:
-                if theme_day:
-                    logger.info(
-                        "主题日主线优先，忽略不喜欢相似度建议 (attempt %s): %s",
-                        attempt + 1,
-                        disliked_similarity_error,
-                    )
-                elif outfit_reference_path:
-                    logger.info(
-                        "小红书真人参考图优先，忽略文本不喜欢相似度建议 (attempt %s): %s",
-                        attempt + 1,
-                        disliked_similarity_error,
-                    )
-                else:
-                    disliked_rejection_feedback = disliked_similarity_error
+                logger.warning(
+                    "穿搭触发不喜欢相似度硬拦截 (attempt %s): %s",
+                    attempt + 1,
+                    disliked_similarity_error,
+                )
+                if outfit_reference_path:
                     logger.warning(
-                        "穿搭触发不喜欢相似度硬拦截 (attempt %s): %s",
-                        attempt + 1,
-                        disliked_similarity_error,
+                        "穿搭参考图本身命中不喜欢记录，停止使用该参考生成日程"
                     )
-                    continue
+                    break
+                disliked_rejection_feedback = disliked_similarity_error
+                continue
             calendar_conflicts = []
             if not self._is_immersive_theme(theme_day, theme_description):
                 calendar_conflicts = day_context.rest_day_conflicts(
@@ -4674,11 +4785,23 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
                     str(similarity_review.get("reason") or "未知原因")[:240],
                 )
 
+            # 随机化时间戳，避免每天输出相同的时间模板
+            try:
+                randomized_schedule, randomized_prompt, randomized_details = randomize_schedule_times(
+                    schedule_display, schedule_prompt, schedule_details
+                )
+                logger.info("已随机化日程时间戳，避免模板化重复")
+            except Exception as exc:
+                logger.warning("时间戳随机化失败，使用原始时间: %s", exc)
+                randomized_schedule = schedule_display
+                randomized_prompt = schedule_prompt
+                randomized_details = schedule_details
+
             persona = self._runtime_persona()
             character_name = persona.get("name") or "角色"
             caption = (data.get("caption", "") or "").strip()
             if not self._caption_is_schedule_plan(caption):
-                caption = self._build_schedule_plan_caption(schedule_display, character_name)
+                caption = self._build_schedule_plan_caption(randomized_schedule, character_name)
 
             entry = DailyEntry(
                 date=date_str,
@@ -4686,9 +4809,9 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
                 base_style=base_style,
                 reference_query=reference_query,
                 outfit=outfit_display,
-                schedule=schedule_display,
-                schedule_prompt=schedule_prompt,
-                schedule_details=schedule_details,
+                schedule=randomized_schedule,
+                schedule_prompt=randomized_prompt,
+                schedule_details=randomized_details,
                 prompt=llm_prompt,
                 caption=caption,
                 status="ok",

@@ -32,6 +32,10 @@ class DailyEntry:
     photo_style_en: str = ""  # LLM 根据当日日程判断的摄影/镜头语言（英文）
     schedule_llm_model: str = ""  # 生成该日程所用的 LLM 模型名
     xiaohongshu_search_query: str = ""  # 先于日程选择的真人穿搭搜索词
+    xiaohongshu_reference_id: str = ""  # 生成日程时绑定的小红书穿搭 ID
+    xiaohongshu_reference_filename: str = ""  # 生成日程时绑定的小红书穿搭文件
+    xiaohongshu_reference_label: str = ""  # 绑定穿搭的人类可读标题
+    xiaohongshu_reference_selection_source: str = ""  # keyword_search / manual / validated_cache
     theme_day: str = ""  # 用户指定或随机选择的主题日
     theme_day_mode: str = ""  # random / custom
     theme_description: str = ""  # 用户对主题日的自由描述，LLM 据此理解穿搭与行程主线
@@ -78,6 +82,12 @@ class DailyEntry:
             photo_style_en=data.get("photo_style_en", ""),
             schedule_llm_model=str(data.get("schedule_llm_model") or data.get("llm_model") or "").strip(),
             xiaohongshu_search_query=str(data.get("xiaohongshu_search_query") or "").strip(),
+            xiaohongshu_reference_id=str(data.get("xiaohongshu_reference_id") or "").strip(),
+            xiaohongshu_reference_filename=str(data.get("xiaohongshu_reference_filename") or "").strip(),
+            xiaohongshu_reference_label=str(data.get("xiaohongshu_reference_label") or "").strip(),
+            xiaohongshu_reference_selection_source=str(
+                data.get("xiaohongshu_reference_selection_source") or ""
+            ).strip(),
             theme_day=str(data.get("theme_day") or "").strip(),
             theme_day_mode=str(data.get("theme_day_mode") or "").strip(),
             theme_description=str(data.get("theme_description") or "").strip(),
