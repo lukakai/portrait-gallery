@@ -21,7 +21,27 @@ from core import get_image_model, save_image, update_metadata
 MODEL_NAME = "qwen-image-2.1-Q8_0"
 UNET_NAME = "qwen_image_2.1-Q8_0.gguf"
 CLIP_NAME = "qwen3vl_8b_nvfp4_heretic.safetensors"
+INT8_MODEL_NAME = "qwen-image-2.1-int8-convrot"
+INT8_UNET_NAME = "qwen_image_2.1_int8_convrot.safetensors"
+INT8_CLIP_NAME = "qwen3vl_8b_w4a8.safetensors"
 VAE_NAME = "qwen_image_2.1_vae_bf16.safetensors"
+
+Q8_PROFILE = {
+    "model_name": MODEL_NAME,
+    "loader_class": "UnetLoaderGGUF",
+    "unet_name": UNET_NAME,
+    "loader_extra_inputs": {},
+    "clip_name": CLIP_NAME,
+    "quantization": "Q8_0",
+}
+INT8_PROFILE = {
+    "model_name": INT8_MODEL_NAME,
+    "loader_class": "UNETLoader",
+    "unet_name": INT8_UNET_NAME,
+    "loader_extra_inputs": {"weight_dtype": "default"},
+    "clip_name": INT8_CLIP_NAME,
+    "quantization": "INT8_CONVROT",
+}
 MAX_PIXELS = 1024 * 1024
 MAX_REFERENCES = 2
 MAX_REFERENCE_BYTES = 32 * 1024 * 1024
@@ -130,6 +150,41 @@ def _json(base_url, path, body=None, timeout=15):
         return json.load(response)
 
 
+def _node_choices(base_url, node_name, input_name):
+    info = _json(base_url, f"/object_info/{node_name}", timeout=5)
+    values = (
+        info.get(node_name, {})
+        .get("input", {})
+        .get("required", {})
+        .get(input_name, [[]])
+    )
+    if not isinstance(values, list) or not values:
+        return []
+    first = values[0]
+    return first if isinstance(first, list) else []
+
+
+def _runtime_profile(base_url):
+    """Pick the first Qwen 2.1 model stack actually exposed by this ComfyUI."""
+    for profile in (Q8_PROFILE, INT8_PROFILE):
+        unet_names = _node_choices(base_url, profile["loader_class"], "unet_name")
+        if profile["unet_name"] not in unet_names:
+            continue
+        clip_names = _node_choices(base_url, "CLIPLoader", "clip_name")
+        if profile["clip_name"] not in clip_names:
+            raise QwenError(
+                f"WIND 已找到 {profile['unet_name']}，但缺少文本编码器：{profile['clip_name']}"
+            )
+        vae_names = _node_choices(base_url, "VAELoader", "vae_name")
+        if VAE_NAME not in vae_names:
+            raise QwenError(f"WIND 缺少 Qwen-Image-2.1 VAE：{VAE_NAME}")
+        return profile
+    raise QwenError(
+        "WIND 未找到可用的 Qwen-Image-2.1 模型。"
+        f"支持：{UNET_NAME}（GGUF Q8）或 {INT8_UNET_NAME}（INT8 convrot）。"
+    )
+
+
 def upload_reference(base_url, data):
     boundary = "qwen_" + uuid.uuid4().hex
     filename = "reference_" + uuid.uuid4().hex + ".png"
@@ -149,15 +204,14 @@ def upload_reference(base_url, data):
 def health():
     base_url = _base_url()
     stats = _json(base_url, "/system_stats", timeout=5)
-    info = _json(base_url, "/object_info/UnetLoaderGGUF", timeout=5)
-    names = info.get("UnetLoaderGGUF", {}).get("input", {}).get("required", {}).get("unet_name", [[]])[0]
-    if UNET_NAME not in names:
-        raise QwenError(f"WIND 未加载所需 Q8 模型：{UNET_NAME}")
+    profile = _runtime_profile(base_url)
     encode = _json(base_url, "/object_info/TextEncodeQwenImage21", timeout=5)
     if "images" not in encode.get("TextEncodeQwenImage21", {}).get("input", {}).get("required", {}):
         raise QwenError("WIND 缺少 Qwen-Image-2.1 图像条件输入。")
     queue = _json(base_url, "/queue", timeout=5)
-    return {"status": "ok", "engine": "qwen", "model": MODEL_NAME, "base_url": base_url,
+    return {"status": "ok", "engine": "qwen", "model": profile["model_name"], "base_url": base_url,
+            "loader": profile["loader_class"], "unet": profile["unet_name"],
+            "quantization": profile["quantization"], "text_encoder": profile["clip_name"],
             "comfyui_version": stats.get("system", {}).get("comfyui_version"),
             "queue_running": len(queue.get("queue_running", [])), "queue_pending": len(queue.get("queue_pending", [])),
             "max_pixels": MAX_PIXELS, "max_references": MAX_REFERENCES,
@@ -165,14 +219,16 @@ def health():
             "size_policy": "preserve_first_reference_aspect"}
 
 
-def build_workflow(prompt, size="", seed=None, steps=25, *, reference_images=None, reference_size=None):
+def build_workflow(prompt, size="", seed=None, steps=25, *, reference_images=None, reference_size=None, model_profile=None):
     seed, steps = validate_settings(prompt, seed, steps)
     if not isinstance(reference_images, (list, tuple)) or not 1 <= len(reference_images) <= MAX_REFERENCES or not all(reference_images):
         raise ValueError("Qwen 图生图工作流必须包含1–2张已上传的参考图。")
     width, height = resolve_size(size, reference_size)
+    profile = model_profile or Q8_PROFILE
+    loader_inputs = {"unet_name": profile["unet_name"], **profile.get("loader_extra_inputs", {})}
     graph = {
-        "1": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": UNET_NAME}},
-        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": CLIP_NAME, "type": "qwen_image", "device": "default"}},
+        "1": {"class_type": profile["loader_class"], "inputs": loader_inputs},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": profile["clip_name"], "type": "qwen_image", "device": "default"}},
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": VAE_NAME}},
         "4": {"class_type": "TextEncodeQwenImage21", "inputs": {"clip": ["2", 0], "vae": ["3", 0], "prompt": prompt, "negative_prompt": "", "resolution": 0}},
         "8": {"class_type": "QwenImage21Cache", "inputs": {"model": ["1", 0], "device": "auto", "dtype": "default"}},
@@ -194,13 +250,23 @@ def generate_image_bytes(prompt, size="", request_info=None, seed=None, steps=25
     prepared = [prepare_reference(path, size) for path in paths]
     base_url = _base_url()
     _json(base_url, "/system_stats", timeout=5)
+    profile = _runtime_profile(base_url)
     uploaded = [upload_reference(base_url, data) for data, _ in prepared]
-    graph, width, height = build_workflow(prompt, seed=seed, steps=steps, reference_images=uploaded, reference_size=prepared[0][1])
+    graph, width, height = build_workflow(
+        prompt,
+        seed=seed,
+        steps=steps,
+        reference_images=uploaded,
+        reference_size=prepared[0][1],
+        model_profile=profile,
+    )
     timeout = max(60, min(1800, int(get_image_model("qwen_timeout", "900"))))
     info = request_info if request_info is not None else {}
     info.update(submitted_prompt=prompt, requested_size=size or "auto", resolved_size=f"{width}x{height}",
                 width=width, height=height, seed=seed, steps=steps, generation_mode="img2img",
-                quantization="Q8_0", text_encoder=CLIP_NAME, comfy_base_url=base_url,
+                model_name=profile["model_name"], loader=profile["loader_class"],
+                unet_name=profile["unet_name"], quantization=profile["quantization"],
+                text_encoder=profile["clip_name"], comfy_base_url=base_url,
                 ref_image=str(paths[0]), ref_image_path=str(paths[0]), ref_images=[str(p) for p in paths],
                 reference_count=len(paths), upstream_references=uploaded,
                 reference_sha256=[hashlib.sha256(data).hexdigest() for data, _ in prepared],
@@ -249,9 +315,10 @@ def generate_image_bytes(prompt, size="", request_info=None, seed=None, steps=25
 def generate(theme, prompt, size="", source="custom", ref_image=None, ref_images=None):
     info = {}
     data, elapsed = generate_image_bytes(prompt, size=size, request_info=info, ref_image=ref_image, ref_images=ref_images)
-    path, filename, created_at = save_image(data, theme, MODEL_NAME, target_size=info["resolved_size"], filename_theme="qwen21_q8_edit")
-    update_metadata(filename, theme, prompt, MODEL_NAME, created_at, elapsed, extra_metadata={
-        **info, "model_name": MODEL_NAME, "size": info["resolved_size"], "source": source,
+    model_name = str(info.get("model_name") or MODEL_NAME)
+    path, filename, created_at = save_image(data, theme, model_name, target_size=info["resolved_size"], filename_theme="qwen21_edit")
+    update_metadata(filename, theme, prompt, model_name, created_at, elapsed, extra_metadata={
+        **info, "model_name": model_name, "size": info["resolved_size"], "source": source,
         "engine": "qwen", "generation_mode": "img2img", "requested_generation_mode": "img2img",
         "custom_ref_mode": "reference", "requested_ref_image": str(ref_image or ""),
         "fallback_used": False, "fallback_from": "", "fallback_to": "",

@@ -68,6 +68,18 @@ class QwenProviderTests(unittest.TestCase):
         self.assertNotIn('EmptyLatentImage', [n['class_type'] for n in graph.values()])
         self.assertEqual((width, height), (512, 768))
 
+    def test_int8_profile_uses_standard_unet_loader(self):
+        graph, _, _ = qwen.build_workflow(
+            'edit',
+            reference_images=['test/ref.png'],
+            reference_size=(512, 768),
+            model_profile=qwen.INT8_PROFILE,
+        )
+        self.assertEqual(graph['1']['class_type'], 'UNETLoader')
+        self.assertEqual(graph['1']['inputs']['unet_name'], qwen.INT8_UNET_NAME)
+        self.assertEqual(graph['1']['inputs']['weight_dtype'], 'default')
+        self.assertEqual(graph['2']['inputs']['clip_name'], qwen.INT8_CLIP_NAME)
+
     def test_two_references_keep_order(self):
         graph, _, _ = qwen.build_workflow('edit', reference_images=['first.png', 'second.png'], reference_size=(512, 768))
         self.assertEqual(graph['21']['inputs']['image'], 'second.png')
@@ -106,7 +118,7 @@ class QwenProviderTests(unittest.TestCase):
     def test_completed_result_checks_image_and_records_references(self):
         completed = {'job': {'status': {'completed': True, 'status_str': 'success'}, 'outputs': {'7': {'images': [{'filename': 'edit.png', 'subfolder': 'test', 'type': 'output'}]}}}}
         info = {}
-        with patch.object(qwen, '_base_url', return_value='http://127.0.0.1:8188'), patch.object(qwen, '_json', side_effect=[{}, {'prompt_id': 'job', 'node_errors': {}}, completed]) as request, patch.object(qwen, 'upload_reference', return_value='test/ref.png'), patch.object(qwen, '_open', return_value=io.BytesIO(self.png())):
+        with patch.object(qwen, '_base_url', return_value='http://127.0.0.1:8188'), patch.object(qwen, '_runtime_profile', return_value=qwen.Q8_PROFILE), patch.object(qwen, '_json', side_effect=[{}, {'prompt_id': 'job', 'node_errors': {}}, completed]) as request, patch.object(qwen, 'upload_reference', return_value='test/ref.png'), patch.object(qwen, '_open', return_value=io.BytesIO(self.png())):
             data, _ = qwen.generate_image_bytes('edit', ref_image=self.ref, request_info=info)
         self.assertTrue(data.startswith(b'\x89PNG'))
         self.assertEqual(info['generation_mode'], 'img2img')
@@ -117,7 +129,7 @@ class QwenProviderTests(unittest.TestCase):
 
     def test_generation_error_is_not_success_or_retry(self):
         error = {'job': {'status': {'completed': False, 'status_str': 'error', 'messages': [['execution_error', {'exception_message': 'out of memory'}]]}}}
-        with patch.object(qwen, '_base_url', return_value='http://127.0.0.1:8188'), patch.object(qwen, '_json', side_effect=[{}, {'prompt_id': 'job'}, error]) as request, patch.object(qwen, 'upload_reference', return_value='test/ref.png'):
+        with patch.object(qwen, '_base_url', return_value='http://127.0.0.1:8188'), patch.object(qwen, '_runtime_profile', return_value=qwen.Q8_PROFILE), patch.object(qwen, '_json', side_effect=[{}, {'prompt_id': 'job'}, error]) as request, patch.object(qwen, 'upload_reference', return_value='test/ref.png'):
             with self.assertRaisesRegex(qwen.QwenError, 'out of memory'):
                 qwen.generate_image_bytes('edit', ref_image=self.ref)
         self.assertEqual(sum(call.args[1] == '/prompt' for call in request.call_args_list), 1)

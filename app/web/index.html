@@ -16590,7 +16590,7 @@ function renderCustomImageModels(models, currentModel, defaultModel) {
   ordered.forEach(model => {
     const opt = document.createElement("option");
     opt.value = model;
-    opt.textContent = model === QWEN_CUSTOM_MODEL ? "Qwen-Image-2.1 Q8" : model;
+    opt.textContent = model === QWEN_CUSTOM_MODEL ? "Qwen-Image-2.1" : model;
     select.appendChild(opt);
   });
   setCustomImageModel(savedModel);

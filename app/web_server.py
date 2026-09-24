@@ -18604,6 +18604,7 @@ JSON 格式：
             classify_style = False
             result = generate_image_bytes(prompt, size=size, request_info=request_info, seed=seed, steps=steps,
                                           ref_image=ref_image, ref_images=ref_images)
+            model_name = str(request_info.get("model_name") or MODEL_NAME)
         elif engine == "gitee":
             from generate_gitee import generate_image_bytes
             from generate_gitee import MODEL_NAME
