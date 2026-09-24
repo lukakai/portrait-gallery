@@ -33,6 +33,8 @@ class ImageUrlConfigTest(unittest.IsolatedAsyncioTestCase):
             "image_gen": {
                 "gitee_url": gitee_url,
                 "gpt_base_url": cls.GPT_URL,
+                "qwen_base_url": "http://192.168.21.40:8188",
+                "qwen_timeout": 900,
             },
             "llm": {"base_url": cls.CPA_URL},
         }
@@ -86,6 +88,51 @@ class ImageUrlConfigTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("gpt_base_url", stored)
             self.assertNotIn("cpa_url", stored)
             self.assertEqual("", stored.get("github_proxy"))
+
+    async def test_qwen_comfyui_url_and_timeout_can_be_overridden(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            server = self._make_server(root)
+            test_server = TestServer(server.app)
+            await test_server.start_server(access_log=None)
+            client = TestClient(test_server)
+            try:
+                response = await client.post("/api/config/keys", json={
+                    "qwen_base_url": "http://192.168.21.55:8188/",
+                    "qwen_timeout": 1200,
+                })
+                payload = await response.json()
+                current_response = await client.get("/api/config/keys")
+                current = await current_response.json()
+            finally:
+                await client.close()
+
+            self.assertEqual(200, response.status, payload)
+            self.assertTrue(payload.get("success"))
+            self.assertEqual("http://192.168.21.55:8188", current.get("qwen_base_url"))
+            self.assertEqual("http://192.168.21.55:8188", current.get("qwen_base_url_local"))
+            self.assertEqual(1200, current.get("qwen_timeout"))
+            stored = json.loads((root / "data" / "api_keys_config.json").read_text(encoding="utf-8"))
+            self.assertEqual("http://192.168.21.55:8188", stored.get("qwen_base_url"))
+            self.assertEqual(1200, stored.get("qwen_timeout"))
+
+    async def test_invalid_qwen_comfyui_url_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            server = self._make_server(root)
+            test_server = TestServer(server.app)
+            await test_server.start_server(access_log=None)
+            client = TestClient(test_server)
+            try:
+                response = await client.post("/api/config/keys", json={
+                    "qwen_base_url": "ftp://192.168.21.40:8188",
+                    "qwen_timeout": 900,
+                })
+                payload = await response.json()
+            finally:
+                await client.close()
+            self.assertEqual(400, response.status, payload)
+            self.assertEqual("invalid_qwen_base_url", payload.get("error"))
 
     async def test_config_write_failure_returns_500_without_false_success(self):
         with tempfile.TemporaryDirectory() as tmpdir:

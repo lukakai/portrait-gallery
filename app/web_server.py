@@ -3825,6 +3825,23 @@ class GalleryServer:
             keys_config.pop(key, None)
 
     @staticmethod
+    def _normalize_qwen_base_url(value: str) -> str:
+        raw = str(value or "").strip().rstrip("/")
+        if not raw:
+            return ""
+        parsed = urlparse(raw)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+        ):
+            return ""
+        return raw
+
+    @staticmethod
     def _configured_image_base_url(url: str) -> str:
         base = str(url or "").strip().rstrip("/")
         for suffix in ("/chat/completions", "/images/generations", "/images/edits"):
@@ -6241,6 +6258,26 @@ class GalleryServer:
             local_gitee_url = ""
         effective_gitee_url = self._effective_gitee_image_url(keys_config)
         effective_gpt_base_url = self._effective_gpt_image_base_url(keys_config)
+        default_qwen_base_url = self._normalize_qwen_base_url(image_config.get("qwen_base_url", ""))
+        local_qwen_base_url = self._normalize_qwen_base_url(keys_config.get("qwen_base_url", ""))
+        if local_qwen_base_url == default_qwen_base_url:
+            local_qwen_base_url = ""
+        effective_qwen_base_url = (
+            self._normalize_qwen_base_url(os.environ.get("QWEN_COMFYUI_URL", ""))
+            or local_qwen_base_url
+            or default_qwen_base_url
+        )
+        try:
+            default_qwen_timeout = max(60, min(1800, int(image_config.get("qwen_timeout", 900) or 900)))
+        except (TypeError, ValueError):
+            default_qwen_timeout = 900
+        try:
+            local_qwen_timeout = int(keys_config.get("qwen_timeout")) if "qwen_timeout" in keys_config else None
+        except (TypeError, ValueError):
+            local_qwen_timeout = None
+        if local_qwen_timeout == default_qwen_timeout:
+            local_qwen_timeout = None
+        effective_qwen_timeout = max(60, min(1800, local_qwen_timeout or default_qwen_timeout))
         video_settings = self._effective_grok_video_settings(keys_config)
         default_github_api = self._github_api_url()
         persona = load_runtime_persona(self.config, self.data_dir)
@@ -6273,6 +6310,12 @@ class GalleryServer:
             "gpt_base_url_default": default_gpt_base_url,
             "gpt_model": self._effective_gpt_image_model(keys_config)[0],
             "gpt_model_default": self._effective_gpt_image_model(keys_config)[1],
+            "qwen_base_url": effective_qwen_base_url,
+            "qwen_base_url_local": local_qwen_base_url,
+            "qwen_base_url_default": default_qwen_base_url,
+            "qwen_timeout": effective_qwen_timeout,
+            "qwen_timeout_local": local_qwen_timeout,
+            "qwen_timeout_default": default_qwen_timeout,
             "gpt_image_endpoints": [
                 {
                     "label": str(endpoint.get("label", "") or "").strip(),
@@ -7315,6 +7358,11 @@ class GalleryServer:
                     raw_default_gpt_base_url = str(image_config.get("gpt_base_url", "") or "").strip()
                     default_gpt_base_url = self._configured_image_base_url(raw_default_gpt_base_url)
                     default_gitee_url = str(image_config.get("gitee_url", "") or DEFAULT_GITEE_IMAGE_URL).strip()
+                    default_qwen_base_url = self._normalize_qwen_base_url(image_config.get("qwen_base_url", ""))
+                    try:
+                        default_qwen_timeout = max(60, min(1800, int(image_config.get("qwen_timeout", 900) or 900)))
+                    except (TypeError, ValueError):
+                        default_qwen_timeout = 900
                     self._drop_redundant_local_url_override(
                         keys_config,
                         "gpt_base_url",
@@ -7331,6 +7379,13 @@ class GalleryServer:
                         "gitee_url",
                         default_gitee_url,
                     )
+                    self._drop_redundant_local_url_override(
+                        keys_config,
+                        "qwen_base_url",
+                        default_qwen_base_url,
+                    )
+                    if keys_config.get("qwen_timeout") == default_qwen_timeout:
+                        keys_config.pop("qwen_timeout", None)
                     keys_config.pop("github_api", None)
 
                     if "gpt_key" in body and body["gpt_key"]:
@@ -7341,6 +7396,40 @@ class GalleryServer:
                             body.get("gpt_base_url"),
                             default_gpt_base_url,
                         )
+                    if "qwen_base_url" in body:
+                        raw_qwen_base_url = str(body.get("qwen_base_url") or "").strip()
+                        normalized_qwen_base_url = self._normalize_qwen_base_url(raw_qwen_base_url)
+                        if raw_qwen_base_url and not normalized_qwen_base_url:
+                            return web.json_response(
+                                {
+                                    "error": "invalid_qwen_base_url",
+                                    "message": "Qwen ComfyUI 地址必须是有效的 http/https 地址，不能包含账号、查询参数或片段。",
+                                },
+                                status=400,
+                            )
+                        self._store_local_url_override(
+                            keys_config,
+                            "qwen_base_url",
+                            normalized_qwen_base_url,
+                            default_qwen_base_url,
+                        )
+                    if "qwen_timeout" in body:
+                        try:
+                            qwen_timeout = int(body.get("qwen_timeout"))
+                        except (TypeError, ValueError):
+                            qwen_timeout = 0
+                        if not 60 <= qwen_timeout <= 1800:
+                            return web.json_response(
+                                {
+                                    "error": "invalid_qwen_timeout",
+                                    "message": "Qwen 超时时间必须在 60-1800 秒之间。",
+                                },
+                                status=400,
+                            )
+                        if qwen_timeout == default_qwen_timeout:
+                            keys_config.pop("qwen_timeout", None)
+                        else:
+                            keys_config["qwen_timeout"] = qwen_timeout
                     if "gpt_model" in body:
                         raw_model = str(body.get("gpt_model") or "").strip()
                         model = self._normalize_image_model_id(raw_model)
@@ -18743,7 +18832,24 @@ JSON 格式：
             if zhuzhu_dir not in sys.path:
                 sys.path.insert(0, zhuzhu_dir)
             from generate_qwen import health
-            payload = await asyncio.get_running_loop().run_in_executor(None, health)
+            requested_base_url = str(request.query.get("base_url") or "").strip()
+            if requested_base_url:
+                normalized_base_url = self._normalize_qwen_base_url(requested_base_url)
+                if not normalized_base_url:
+                    return web.json_response(
+                        {
+                            "status": "unavailable",
+                            "engine": "qwen",
+                            "error": "Qwen ComfyUI 地址格式不正确。",
+                        },
+                        status=400,
+                    )
+            else:
+                normalized_base_url = ""
+            payload = await asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda: health(normalized_base_url),
+            )
             return web.json_response(payload)
         except Exception as exc:
             return web.json_response({"status": "unavailable", "engine": "qwen", "error": str(exc)}, status=503)

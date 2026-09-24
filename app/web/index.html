@@ -8516,6 +8516,35 @@ textarea:focus-visible,
             </div>
           </div>
           <div class="sk-provider-label">
+            <span>Qwen-Image-2.1</span>
+            <small>Windows ComfyUI · 图生图</small>
+          </div>
+          <div class="sk-engine-grid sk-engine-grid--three">
+            <div class="sk-field">
+              <label for="skQwenBaseUrl">ComfyUI Base URL</label>
+              <div class="sk-desc">Windows 上 ComfyUI 的局域网地址，例如 http://192.168.21.40:8188</div>
+              <input type="text" id="skQwenBaseUrl" placeholder="http://192.168.21.40:8188">
+              <div class="sk-status" id="skQwenBaseUrlStatus">加载中...</div>
+            </div>
+            <div class="sk-field">
+              <label for="skQwenTimeout">生成超时（秒）</label>
+              <div class="sk-desc">允许 60-1800 秒；只影响 Qwen 图生图等待时间</div>
+              <input type="number" id="skQwenTimeout" min="60" max="1800" step="30" value="900">
+              <div class="sk-status" id="skQwenTimeoutStatus">加载中...</div>
+            </div>
+            <div class="sk-field sk-engine-option-field">
+              <div class="sk-gitee-fallback-inline">
+                <div class="sk-gitee-fallback-copy">
+                  <span class="sk-gitee-fallback-title">ComfyUI 连接</span>
+                  <span class="sk-gitee-fallback-hint">测试当前输入的地址，并显示实际加载的 Qwen 模型</span>
+                  <div class="sk-status" id="skQwenHealthStatus">○ 未检测</div>
+                </div>
+                <button type="button" class="sk-llm-test-btn" id="skQwenHealthBtn" onclick="testQwenHealth()">测试连接</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="sk-provider-label">
             <span>Gitee</span>
             <small>GPT Image 失败后的可选回退</small>
           </div>
@@ -18398,6 +18427,8 @@ function openSettings(panel = "") {
   document.getElementById("skGiteeKey").value = "";
   document.getElementById("skGptKey").value = "";
   document.getElementById("skGptBaseUrl").value = "";
+  document.getElementById("skQwenBaseUrl").value = "";
+  document.getElementById("skQwenTimeout").value = "900";
   document.getElementById("skGrokVideoUrl").value = "";
   document.getElementById("skGrokVideoModel").value = "";
   document.getElementById("skGithubProxy").value = "";
@@ -19302,6 +19333,38 @@ async function loadSettingsStatus() {
       gptBaseUrlStatus.textContent = "○ 必填";
       gptBaseUrlStatus.className = "sk-status unset";
     }
+    const qwenBaseUrlEl = document.getElementById("skQwenBaseUrl");
+    const qwenBaseUrlStatus = document.getElementById("skQwenBaseUrlStatus");
+    const qwenTimeoutEl = document.getElementById("skQwenTimeout");
+    const qwenTimeoutStatus = document.getElementById("skQwenTimeoutStatus");
+    if (qwenBaseUrlEl) {
+      qwenBaseUrlEl.value = data.qwen_base_url_local || data.qwen_base_url || "";
+      qwenBaseUrlEl.dataset.localValue = data.qwen_base_url_local || "";
+      qwenBaseUrlEl.dataset.defaultValue = data.qwen_base_url_default || "";
+    }
+    if (qwenBaseUrlStatus) {
+      if (qwenBaseUrlEl && qwenBaseUrlEl.value.trim()) {
+        qwenBaseUrlStatus.textContent = "✓ 已设置";
+        qwenBaseUrlStatus.className = "sk-status set";
+      } else {
+        qwenBaseUrlStatus.textContent = "○ 未设置";
+        qwenBaseUrlStatus.className = "sk-status unset";
+      }
+    }
+    if (qwenTimeoutEl) {
+      qwenTimeoutEl.value = String(data.qwen_timeout || data.qwen_timeout_default || 900);
+      qwenTimeoutEl.dataset.defaultValue = String(data.qwen_timeout_default || 900);
+    }
+    if (qwenTimeoutStatus) {
+      qwenTimeoutStatus.textContent = "当前：" + String(data.qwen_timeout || 900) + " 秒";
+      qwenTimeoutStatus.className = "sk-status set";
+    }
+    const qwenHealthStatus = document.getElementById("skQwenHealthStatus");
+    if (qwenHealthStatus) {
+      qwenHealthStatus.textContent = qwenBaseUrlEl && qwenBaseUrlEl.value.trim() ? "○ 点击测试连接" : "○ 请先填写 ComfyUI 地址";
+      qwenHealthStatus.className = "sk-status unset";
+    }
+
     const gptStatus = document.getElementById("skGptStatus");
     if (data.gpt_key) {
       updateStatus("skGptStatus", data.gpt_key);
@@ -19892,6 +19955,57 @@ function collectGptEndpoints() {
   }).filter(endpoint => endpoint.label || endpoint.base_url || endpoint.api_key);
 }
 
+async function testQwenHealth() {
+  const button = document.getElementById("skQwenHealthBtn");
+  const status = document.getElementById("skQwenHealthStatus");
+  const baseUrl = document.getElementById("skQwenBaseUrl")?.value.trim() || "";
+  if (!baseUrl) {
+    if (status) {
+      status.textContent = "○ 请先填写 ComfyUI 地址";
+      status.className = "sk-status unset";
+    }
+    return;
+  }
+  if (!/^https?:\/\/[^\s]+$/i.test(baseUrl)) {
+    if (status) {
+      status.textContent = "❌ 地址格式不正确";
+      status.className = "sk-status unset";
+    }
+    return;
+  }
+  if (button) {
+    button.disabled = true;
+    button.textContent = "测试中...";
+  }
+  if (status) {
+    status.textContent = "⏳ 正在连接 Windows ComfyUI...";
+    status.className = "sk-status";
+  }
+  try {
+    const res = await fetch(`${API}/api/qwen/health?base_url=${encodeURIComponent(baseUrl)}`);
+    const data = await res.json();
+    if (!res.ok || data.status !== "ok") {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    if (status) {
+      const model = data.model || data.unet || "Qwen-Image-2.1";
+      const quant = data.quantization ? " · " + data.quantization : "";
+      status.textContent = "✓ 已连接：" + model + quant;
+      status.className = "sk-status set";
+    }
+  } catch (error) {
+    if (status) {
+      status.textContent = "❌ " + String(error.message || error);
+      status.className = "sk-status unset";
+    }
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = "测试连接";
+    }
+  }
+}
+
 async function saveSettings() {
   const giteeUrl = document.getElementById("skGiteeUrl").value.trim();
   const giteeKey = document.getElementById("skGiteeKey").value.trim();
@@ -19899,6 +20013,8 @@ async function saveSettings() {
   const gptBaseUrlEl = document.getElementById("skGptBaseUrl");
   const cpaUrlEl = document.getElementById("skCpaUrl");
   const gptBaseUrl = gptBaseUrlEl.value.trim();
+  const qwenBaseUrl = document.getElementById("skQwenBaseUrl")?.value.trim() || "";
+  const qwenTimeout = Number.parseInt(document.getElementById("skQwenTimeout")?.value || "900", 10);
   const cpaUrl = cpaUrlEl.value.trim();
   const cpaKey = document.getElementById("skCpaKey").value.trim();
   const githubProxy = document.getElementById("skGithubProxy").value.trim();
@@ -19927,6 +20043,14 @@ async function saveSettings() {
   if (!giteeKey && !hasSavedSecret("gitee_key")) missing.push("Gitee API Key");
   requireSettingsValue("GPT Image Base URL", gptBaseUrl, missing);
   if (!gptKey && !hasSavedSecret("gpt_key")) missing.push("GPT Image Key");
+  if (qwenBaseUrl && !/^https?:\/\/[^\s]+$/i.test(qwenBaseUrl)) {
+    showToast("Qwen ComfyUI 地址格式不正确", 7000);
+    return;
+  }
+  if (!Number.isInteger(qwenTimeout) || qwenTimeout < 60 || qwenTimeout > 1800) {
+    showToast("Qwen 超时时间必须在 60-1800 秒之间", 7000);
+    return;
+  }
   requireSettingsValue("LLM Base URL", cpaUrl, missing);
   if (!cpaKey && !hasSavedSecret("cpa_key")) missing.push("LLM API Key");
   if (missing.length) {
@@ -19945,6 +20069,8 @@ async function saveSettings() {
     body.gitee_url = giteeUrl;
     if (gptKey) body.gpt_key = gptKey;
     body.gpt_base_url = gptBaseUrl;
+    body.qwen_base_url = qwenBaseUrl;
+    body.qwen_timeout = qwenTimeout;
     const imageModelSelect = document.getElementById("skGptModel");
     if (!imageModelSelect.disabled) body.gpt_model = imageModelSelect.value;
     body.gpt_image_endpoints = collectGptEndpoints();

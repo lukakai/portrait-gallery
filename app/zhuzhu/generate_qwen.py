@@ -124,8 +124,8 @@ def prepare_reference(path, size=""):
     return output.getvalue(), target
 
 
-def _base_url():
-    value = str(os.getenv("QWEN_COMFYUI_URL") or get_image_model("qwen_base_url", "")).strip().rstrip("/")
+def _base_url(override=""):
+    value = str(override or os.getenv("QWEN_COMFYUI_URL") or get_image_model("qwen_base_url", "")).strip().rstrip("/")
     parts = urllib.parse.urlsplit(value)
     if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
         raise QwenError("请在 image_gen.qwen_base_url 配置 WIND ComfyUI 的 HTTP 地址。")
@@ -201,8 +201,8 @@ def upload_reference(base_url, data):
     return subfolder + "/" + name
 
 
-def health():
-    base_url = _base_url()
+def health(base_url_override=""):
+    base_url = _base_url(base_url_override)
     stats = _json(base_url, "/system_stats", timeout=5)
     profile = _runtime_profile(base_url)
     encode = _json(base_url, "/object_info/TextEncodeQwenImage21", timeout=5)

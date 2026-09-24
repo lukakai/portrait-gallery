@@ -166,6 +166,21 @@ class QwenProviderTests(unittest.TestCase):
         self.assertEqual(PortraitGalleryApp._engine_from_model_name('gpt-image-2'), 'gptimage')
 
 
+class QwenSettingsUiTests(unittest.TestCase):
+    def test_settings_exposes_comfyui_controls_and_health_test(self):
+        html = (Path(APP_DIR) / "web" / "index.html").read_text(encoding="utf-8")
+        for marker in (
+            'id="skQwenBaseUrl"',
+            'id="skQwenTimeout"',
+            'id="skQwenHealthBtn"',
+            'async function testQwenHealth()',
+            'body.qwen_base_url = qwenBaseUrl',
+            'body.qwen_timeout = qwenTimeout',
+        ):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, html)
+
+
 class Request:
     def __init__(self, body):
         self.body = body
