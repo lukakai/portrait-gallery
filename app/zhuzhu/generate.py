@@ -28,6 +28,7 @@ from core import (
     send_photo,
     update_metadata_caption,
 )
+from generate_qwen import generate as generate_with_qwen, MODEL_NAME as QWEN_MODEL_NAME
 from generate_gitee import MODEL_NAME as GITEE_MODEL_NAME
 from generate_gitee import generate as generate_with_gitee
 from generate_gptimage import GPTIMAGE_DIRECT_MODEL
@@ -924,7 +925,6 @@ def generate(
     schedule_activity = ""
     if schedule_ctx and theme in DAILY_THEMES and not prompt_final:
         # Extract activity text for schedule-aware prompt building
-        import re
         m = re.search(r"Today's plan:\s*(.+?)(?:\.\s*(?:Time|Style):|$)", schedule_ctx)
         if m:
             schedule_activity = m.group(1).strip()
@@ -1026,7 +1026,12 @@ def generate(
     actual_style = explicit_style or auto_style
 
     used_model = ""
-    if theme == "sexy":
+    if engine == "qwen":
+        path = generate_with_qwen(theme, resolved_prompt, size=size or "", source=source,
+                                  ref_image=ref_image, ref_images=ref_images)
+        if path:
+            used_model = QWEN_MODEL_NAME
+    elif theme == "sexy":
         path = generate_with_gitee(
             theme,
             send=False,
@@ -1131,12 +1136,20 @@ def generate(
 
     caption_text = None
     if path and caption:
-        caption_text = build_caption_for_image(theme, path, schedule_time=schedule_raw, schedule_date=schedule_date)
+        caption_schedule_time = schedule_raw or schedule_time
+        caption_text = build_caption_for_image(
+            theme,
+            path,
+            schedule_time=caption_schedule_time,
+            schedule_date=schedule_date,
+            require_image=True,
+            allow_fallback=False,
+        )
         if caption_text:
             update_metadata_caption(os.path.basename(path), caption_text)
-            if send:
-                send_photo(path, caption_text)
             print(f"CAPTION:{caption_text}")
+    if path and send:
+        send_photo(path, caption_text)
 
     # Precision edits are merged by the app after reference-mode validation.
     if path and not precise_edit:
@@ -1161,7 +1174,7 @@ def generate(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="聊天生图主入口")
     parser.add_argument("--theme", choices=ALL_THEMES, default=None)
-    parser.add_argument("--engine", choices=["gitee", "gemini", "gptimage"], default="gptimage", help="默认 GPT Image，失败自动降级")
+    parser.add_argument("--engine", choices=["gitee", "gemini", "gptimage", "qwen"], default="gptimage", help="默认 GPT Image，失败自动降级")
     parser.add_argument("--caption", action="store_true")
     parser.add_argument("--send", action="store_true")
     parser.add_argument("--prompt", type=str, default=None, help="自定义描述（自动注入前缀+外貌）")

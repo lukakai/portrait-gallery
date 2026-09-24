@@ -146,8 +146,11 @@ class ImageGenerator:
         if not storage_ready:
             logger.error("已阻止生图：本地图片暂存不可用，未调用上游 API: %s", storage_error)
             return None
-
+        if image_model.lower() in {"qwen-image-2.1", "qwen-image-2.1-q8_0", "qwen"}:
+            engine = "qwen"
         engine = engine or self.default_engine
+        if engine == "qwen":
+            timeout = max(timeout, int(self.config.get("image_gen", {}).get("qwen_timeout", 900)) + 90)
         if not timeout:
             timeout = image_process_timeout(self.config, with_reference_fallback=bool(style or ref_image or ref_images))
         model_label = image_model or "-"

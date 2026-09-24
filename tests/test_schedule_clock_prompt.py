@@ -293,7 +293,7 @@ class ScheduleClockPromptTest(unittest.TestCase):
             unified_generate,
             "build_caption_for_image",
             return_value="运动装备再检查一遍。",
-        ), patch.object(
+        ) as build_caption, patch.object(
             unified_generate,
             "update_metadata_caption",
         ) as persist_caption, patch.object(
@@ -316,6 +316,14 @@ class ScheduleClockPromptTest(unittest.TestCase):
         persist_caption.assert_called_once_with(
             "generated.png",
             "运动装备再检查一遍。",
+        )
+        build_caption.assert_called_once_with(
+            "noon",
+            "/tmp/generated.png",
+            schedule_time="12:36 在健身房更衣室整理运动装备",
+            schedule_date="",
+            require_image=True,
+            allow_fallback=False,
         )
 
     def test_next_caption_activity_comes_only_from_persisted_schedule(self):
@@ -422,16 +430,14 @@ class ScheduleClockPromptTest(unittest.TestCase):
             bad,
             schedule,
         )
-        self.assertFalse(zhuzhu_core._caption_rejection_reason(cleaned, schedule))
-        self.assertTrue(zhuzhu_core._caption_is_mostly_chinese(cleaned))
-        self.assertNotIn('The user wants', cleaned)
+        self.assertEqual('', cleaned)
 
     def test_best_caption_rejects_instruction_leak(self):
         bad = 'The user wants me to write a short little thought in the tone of 猪猪 for a photo.'
         good = '猪猪先把冷盘摆整齐，别在火候上分心。'
         self.assertEqual(zhuzhu_core._best_caption(bad, good), good)
 
-    def test_caption_fallback_does_not_invent_a_future_task(self):
+    def test_scheduled_caption_fallback_fails_closed_without_an_image(self):
         with patch.object(zhuzhu_core, "_next_schedule_activity", return_value=""):
             caption = zhuzhu_core._personalized_caption_fallback(
                 "noon",
@@ -439,10 +445,7 @@ class ScheduleClockPromptTest(unittest.TestCase):
                 "12:36 在厨房做午餐",
             )
 
-        self.assertNotIn("等会儿", caption)
-        self.assertNotIn("开播", caption)
-        self.assertNotIn("下午", caption)
-        self.assertNotIn("明天", caption)
+        self.assertEqual("", caption)
 
     def test_caption_fallback_keeps_concrete_produce_context(self):
         schedule = "10:33 在庄园果蔬木架区挑选当季小番茄与迷迭香供茶席点缀"
@@ -453,10 +456,7 @@ class ScheduleClockPromptTest(unittest.TestCase):
             schedule,
         )
 
-        self.assertIn("番茄", caption)
-        self.assertIn("迷迭香", caption)
-        self.assertNotIn("雪枫把注意力", caption)
-        self.assertFalse(zhuzhu_core._caption_rejection_reason(caption, schedule))
+        self.assertEqual("", caption)
 
     def test_generic_caption_fallback_keeps_an_activity_anchor(self):
         caption = zhuzhu_core._personalized_caption_fallback(
@@ -465,8 +465,7 @@ class ScheduleClockPromptTest(unittest.TestCase):
             "15:20 在印刷工作室校对新色卡编号",
         )
 
-        self.assertIn("色卡编号", caption)
-        self.assertNotIn("雪枫把注意力", caption)
+        self.assertEqual("", caption)
 
     def test_drawing_caption_fallback_uses_drawing_specific_thought(self):
         caption = zhuzhu_core._personalized_caption_fallback(
@@ -475,10 +474,7 @@ class ScheduleClockPromptTest(unittest.TestCase):
             "09:28 在客厅地板铺开大幅牛皮纸，用炭笔勾勒人物动态线稿",
         )
 
-        self.assertTrue(any(word in caption for word in ("炭笔", "动态线", "线稿")))
-        self.assertFalse(
-            zhuzhu_core._caption_is_generic_template(caption)
-        )
+        self.assertEqual("", caption)
 
     def test_gallery_recognizes_legacy_context_free_caption(self):
         self.assertTrue(
@@ -509,9 +505,8 @@ class ScheduleClockPromptTest(unittest.TestCase):
                 {},
             )
 
-        self.assertIn("番茄", normalized["caption"])
-        self.assertIn("迷迭香", normalized["caption"])
-        self.assertEqual("ready", normalized["caption_status"])
+        self.assertEqual("", normalized["caption"])
+        self.assertEqual("", normalized["caption_status"])
 
     def test_filename_timestamp_uses_configured_timezone(self):
         timestamp = 1784176761

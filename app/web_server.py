@@ -42,7 +42,12 @@ from aiohttp import web
 from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 
 from llm_helpers import model_unavailable
-from delivery import is_ambiguous_delivery_timeout
+from delivery import (
+    DELIVERY_UNCERTAIN_ERROR,
+    is_ambiguous_delivery_timeout,
+    is_delivery_uncertain_error,
+)
+
 from characters import (
     LOCAL_CHARACTER_SOURCE,
     delete_manual_character,
@@ -50,6 +55,8 @@ from characters import (
     upsert_manual_character,
 )
 from group_chat import GroupChatStore
+from image_comparison import group_qwen_edits
+from image_version_delete import VersionDeleteError, delete_history_version
 from social import REACTION_KINDS, SocialStore
 from social_hub import (
     SocialHubSettingsStore,
@@ -63,6 +70,8 @@ from image_editing import (
     normalize_image_edit_instruction,
     normalize_image_edit_schedule_description,
     normalize_image_edit_target,
+    reference_image_dimensions,
+    resolve_reference_output_size,
 )
 from image_versions import (
     archive_image_version,
@@ -565,6 +574,8 @@ class GalleryServer:
             self.gallery_auth_middleware,
             self.image_storage_middleware,
         ])
+        self.app.on_response_prepare.append(self._set_html_cache_headers)
+
         self._setup_routes()
         self.app.on_cleanup.append(self._cleanup_group_chat_background_tasks)
         self.app.on_cleanup.append(self._cleanup_video_generation_tasks)
@@ -793,26 +804,37 @@ class GalleryServer:
     @web.middleware
     async def gallery_auth_middleware(self, request: web.Request, handler):
         """Require the gallery password for non-local gallery data access."""
-        path = request.path
-        protected_path = (
-            (
-                path.startswith("/api/")
-                and path not in GALLERY_AUTH_PUBLIC_PATHS
-                and not path.startswith("/api/social/hub/")
-            )
-            or path.startswith("/images/")
-            or path.startswith("/local-refs/")
-        )
-        if protected_path:
-            if not self._request_has_gallery_access(request):
-                payload, status = self._auth_required_payload(request)
-                return web.json_response(payload, status=status)
-            if not self._same_origin_write(request):
-                return web.json_response(
-                    {"error": "origin_not_allowed", "message": "请求来源与画廊地址不一致。"},
-                    status=403,
+        try:
+            path = request.path
+            protected_path = (
+                (
+                    path.startswith("/api/")
+                    and path not in GALLERY_AUTH_PUBLIC_PATHS
+                    and not path.startswith("/api/social/hub/")
                 )
-        return await handler(request)
+                or path.startswith("/images/")
+                or path.startswith("/local-refs/")
+            )
+            if protected_path:
+                if not self._request_has_gallery_access(request):
+                    payload, status = self._auth_required_payload(request)
+                    return web.json_response(payload, status=status)
+                if not self._same_origin_write(request):
+                    return web.json_response(
+                        {"error": "origin_not_allowed", "message": "请求来源与画廊地址不一致。"},
+                        status=403,
+                    )
+            return await handler(request)
+        except OSError as exc:
+            logger.error("Gallery storage is not accessible: %s", exc)
+            return web.json_response(
+                {
+                    "error": "storage_unavailable",
+                    "message": "画廊数据目录当前不可访问，请检查服务进程的磁盘访问权限。",
+                },
+                status=503,
+                headers={"Retry-After": "60"},
+            )
 
     @staticmethod
     def _request_writes_gallery_image(request: web.Request) -> bool:
@@ -880,6 +902,7 @@ class GalleryServer:
         self.app.router.add_get("/api/today", self.handle_today)
         self.app.router.add_get("/api/gallery", self.handle_gallery)
         self.app.router.add_get("/api/entries/{date}", self.handle_entry)
+        self.app.router.add_get("/api/reference-size", self.handle_reference_size)
         self.app.router.add_get("/api/ref-list", self.handle_ref_list)
         self.app.router.add_get("/api/uploaded-refs", self.handle_uploaded_refs)
         self.app.router.add_post("/api/upload-ref", self.handle_upload_ref)
@@ -956,6 +979,10 @@ class GalleryServer:
             "/api/images/{img_id}/versions/{version_id}/activate",
             self.handle_activate_image_version,
         )
+        self.app.router.add_delete(
+            "/api/images/{img_id}/versions/{version_id}",
+            self.handle_delete_image_version,
+        )
         self.app.router.add_get("/api/images/{img_id}", self.handle_image_detail)
         self.app.router.add_post(
             "/api/images/{img_id}/recognize-outfit",
@@ -981,6 +1008,7 @@ class GalleryServer:
         self.app.router.add_post("/api/models/test", self.handle_test_llm_model)
         self.app.router.add_get("/api/image-models", self.handle_image_models)
         # Hermes 纯净生图 API（不注入 persona）
+        self.app.router.add_get("/api/qwen/health", self.handle_qwen_health)
         self.app.router.add_post("/api/hermes/text-to-image", self.handle_hermes_text_to_image)
         self.app.router.add_post("/api/hermes/image-to-image", self.handle_hermes_image_to_image)
         self.app.router.add_get("/api/hermes/check-update", self.handle_hermes_check_update)
@@ -1053,6 +1081,13 @@ class GalleryServer:
             "/api/social/hub/media/{filename}",
             self.handle_social_hub_media,
         )
+
+    @staticmethod
+    async def _set_html_cache_headers(request: web.Request, response: web.StreamResponse):
+        # HTML contains the application JS; revalidate it, including 304 replies.
+        # Keep image caching and authenticated LAN access unchanged.
+        if response.content_type == "text/html" or request.path in {"/", "/static/index.html"}:
+            response.headers["Cache-Control"] = "no-cache, private"
 
     async def handle_index(self, request: web.Request):
         """返回画廊页面"""
@@ -1172,6 +1207,16 @@ class GalleryServer:
         return response
 
     async def handle_auth_login(self, request: web.Request):
+        # Shared-password service: bound total attempts, including concurrent ones.
+        now = time.monotonic()
+        attempts = [t for t in getattr(self, "_login_attempts", []) if now - t < 60]
+        self._login_attempts = attempts
+        if len(attempts) >= 10:
+            return web.json_response(
+                {"error": "rate_limited", "message": "登录尝试过于频繁，请一分钟后重试。"},
+                status=429, headers={"Retry-After": "60"},
+            )
+        attempts.append(now)
         if not self._gallery_password_configured():
             return web.json_response(
                 {
@@ -1184,7 +1229,7 @@ class GalleryServer:
 
         body = await self._read_json_body(request)
         password = str(body.get("password") or "")
-        if not self._verify_gallery_password(password):
+        if not await asyncio.to_thread(self._verify_gallery_password, password):
             return web.json_response(
                 {"error": "invalid_password", "message": "访问密码不正确。"},
                 status=401,
@@ -4357,12 +4402,60 @@ class GalleryServer:
         available.reverse()
         edit_history = entry.get("edit_history")
         edit_count = len(edit_history) if isinstance(edit_history, list) else 0
+        try:
+            deleted_count = max(0, int(entry.get("deleted_version_count") or 0))
+        except (TypeError, ValueError):
+            deleted_count = 0
         return web.json_response({
             "image_filename": img_id,
             "version_count": len(available),
-            "unavailable_count": max(0, edit_count - len(available)),
+            "unavailable_count": max(0, edit_count - len(available) - deleted_count),
+            "deleted_count": deleted_count,
             "items": available,
         })
+
+    async def handle_delete_image_version(self, request: web.Request):
+        """Delete only the requested owned archive; never replace the current image."""
+        try:
+            img_id = self._normalize_gallery_image_filename(request.match_info.get("img_id", ""))
+        except ValueError:
+            return web.json_response({"error": "invalid_filename"}, status=400)
+        version_id = str(request.match_info.get("version_id") or "").strip().lower()
+        if not re.fullmatch(r"[a-f0-9]{32}", version_id):
+            return web.json_response({"error": "invalid_version_id"}, status=400)
+        lock = self._reserve_image_mutation_lock(img_id)
+        acquired = False
+        try:
+            try:
+                await asyncio.wait_for(lock.acquire(), timeout=1.5)
+                acquired = True
+            except asyncio.TimeoutError:
+                return web.json_response({"error": "image_busy", "message": "当前图片正在重抽、编辑或切换版本，请稍后再删除。"}, status=409)
+            future = asyncio.get_running_loop().run_in_executor(
+                None, delete_history_version, self.data_dir, img_id, version_id,
+                self._image_file_path(img_id),
+            )
+            try:
+                result = await asyncio.shield(future)
+            except asyncio.CancelledError:
+                # Do not release the image lock while the filesystem worker runs.
+                await asyncio.shield(future)
+                raise
+            response = await self.handle_image_versions(request)
+            payload = json.loads(response.text)
+            payload.update(result)
+            # Count only files still available to the history UI.
+            payload["version_count"] = len(payload.get("items") or [])
+            return web.json_response(payload, headers={"Cache-Control": "no-store"})
+        except VersionDeleteError as exc:
+            return web.json_response({"error": exc.code, "message": exc.message}, status=exc.status)
+        except Exception:
+            logger.exception("Delete history version failed: image=%s version=%s", img_id, version_id)
+            return web.json_response({"error": "version_delete_failed", "message": "历史版本删除失败，当前图片未改变，请稍后重试。"}, status=500)
+        finally:
+            if acquired and lock.locked():
+                lock.release()
+            self._release_image_mutation_lock(img_id, lock)
 
     async def handle_image_version_file(self, request: web.Request):
         """Serve one archived version only when it belongs to the current card."""
@@ -4707,6 +4800,16 @@ class GalleryServer:
                 "agent": delivery.get("agent", ""),
                 "message": f"已发送到{label}",
             })
+        if is_delivery_uncertain_error(self._manual_send_last_error):
+            return web.json_response({
+                "status": "uncertain",
+                "channel": channel,
+                "agent": delivery.get("agent", ""),
+                "message": (
+                    "TG 返回超时，图片是否送达尚不确定；为避免重复已停止自动重试，"
+                    "请先在 TG 确认。"
+                ),
+            }, status=202)
         return web.json_response({
             "error": "send_failed",
             "channel": channel,
@@ -4723,6 +4826,11 @@ class GalleryServer:
             openclaw_ok = await self._send_existing_openclaw(channel, image_path, caption, delivery)
             if openclaw_ok:
                 return True
+            if is_delivery_uncertain_error(self._manual_send_last_error):
+                logger.warning(
+                    "手动 OpenClaw TG 发送结果未知；为避免重复，不执行 Hermes fallback"
+                )
+                return False
             logger.warning("手动 OpenClaw 发送失败，尝试 Hermes fallback: channel=%s", channel)
         return await self._send_existing_hermes(channel, image_path, caption, delivery)
 
@@ -4761,10 +4869,16 @@ class GalleryServer:
                 f"MEDIA:{image_path}",
                 f"{label}图片",
                 required=True,
-                assume_delivered_on_timeout=channel == "telegram",
+                stop_retry_on_ambiguous_timeout=channel == "telegram",
             )
             if not image_ok:
-                logger.error("%s手动发送失败: 图片未送达，跳过文案发送", label)
+                if is_delivery_uncertain_error(self._manual_send_last_error):
+                    logger.warning(
+                        "%s手动发送结果未知；为避免重复已停止自动重试，跳过文案发送",
+                        label,
+                    )
+                else:
+                    logger.error("%s手动发送失败: 图片未送达，跳过文案发送", label)
                 return False
             caption_ok = True
             if caption:
@@ -4836,9 +4950,10 @@ class GalleryServer:
             if channel == "telegram":
                 logger.warning(
                     "OpenClaw TG手动发送结果未知；为避免重复图片，"
-                    "停止 fallback 并按已送达处理"
+                    "停止 fallback 并记录为待确认"
                 )
-                return True
+                self._manual_send_last_error = DELIVERY_UNCERTAIN_ERROR
+                return False
             return False
         except Exception as e:
             logger.warning("OpenClaw %s手动发送异常: %s", label, e)
@@ -4851,10 +4966,11 @@ class GalleryServer:
         if channel == "telegram" and is_ambiguous_delivery_timeout(output):
             logger.warning(
                 "OpenClaw TG手动发送结果未知；为避免重复图片，"
-                "停止 fallback 并按已送达处理: output=%s",
+                "停止 fallback 并记录为待确认: output=%s",
                 output,
             )
-            return True
+            self._manual_send_last_error = DELIVERY_UNCERTAIN_ERROR
+            return False
         logger.warning("OpenClaw %s手动发送失败: exit=%s output=%s", label, result.returncode, output)
         return False
 
@@ -4865,7 +4981,7 @@ class GalleryServer:
         message: str,
         label: str,
         required: bool = True,
-        assume_delivered_on_timeout: bool = False,
+        stop_retry_on_ambiguous_timeout: bool = False,
     ) -> bool:
         attempts = 1 + len(SEND_RETRY_DELAYS_SECONDS)
         last_output = ""
@@ -4891,13 +5007,14 @@ class GalleryServer:
             except subprocess.TimeoutExpired:
                 last_output = f"hermes send timed out after {SEND_TIMEOUT_SECONDS}s"
                 logger.warning("%s发送超时: attempt=%s/%s", label, attempt_no, attempts)
-                if assume_delivered_on_timeout:
+                if stop_retry_on_ambiguous_timeout:
                     logger.warning(
                         "%s发送结果未知；为避免重复图片，"
-                        "停止自动重试并按已送达处理",
+                        "停止自动重试并记录为待确认",
                         label,
                     )
-                    return True
+                    self._manual_send_last_error = DELIVERY_UNCERTAIN_ERROR
+                    return False
                 continue
             except Exception as e:
                 last_output = str(e)
@@ -4909,14 +5026,15 @@ class GalleryServer:
                 logger.info("%s发送成功", label)
                 return True
             last_output = output or f"exit code {result.returncode}"
-            if assume_delivered_on_timeout and is_ambiguous_delivery_timeout(last_output):
+            if stop_retry_on_ambiguous_timeout and is_ambiguous_delivery_timeout(last_output):
                 logger.warning(
                     "%s发送结果未知；为避免重复图片，"
-                    "停止自动重试并按已送达处理: output=%s",
+                    "停止自动重试并记录为待确认: output=%s",
                     label,
                     last_output,
                 )
-                return True
+                self._manual_send_last_error = DELIVERY_UNCERTAIN_ERROR
+                return False
             if self._is_wechat_context_error(last_output):
                 self._manual_send_last_error = (
                     "微信会话上下文已失效。请先在微信里给 Hermes 发任意一条消息，"
@@ -5392,12 +5510,6 @@ class GalleryServer:
     def _today_completed_photo_count(self) -> int:
         today_str = self._today().isoformat()
         seen = set()
-        schedule_entry = self._today_schedule_entry(today_str)
-        current_schedule_times = set()
-        for line in str(schedule_entry.get("schedule") or "").splitlines():
-            time_text, _ = self._parse_time_activity(line)
-            if time_text:
-                current_schedule_times.add(time_text)
         try:
             store = ScheduleStore(self.data_dir)
             all_data = store.load()
@@ -5410,12 +5522,7 @@ class GalleryServer:
                     continue
                 if str(entry.get("source") or "").strip() not in SCHEDULED_PHOTO_SOURCES:
                     continue
-                if entry.get("delivery_status") in {"sending", "failed"}:
-                    continue
-                photo_time, _ = self._parse_time_activity(
-                    str(entry.get("schedule_time") or entry.get("time") or "")
-                )
-                if not photo_time or photo_time not in current_schedule_times:
+                if entry.get("delivery_status") in {"sending", "failed", "uncertain"}:
                     continue
                 img_file = entry.get("image_filename", "")
                 if not img_file or img_file in seen:
@@ -5454,7 +5561,8 @@ class GalleryServer:
                 1 for job in jobs if job.get("status") in ("scheduled", "running", "sending")
             )
             failed_today = sum(
-                1 for job in jobs if job.get("status") in ("failed", "delivery_failed")
+                1 for job in jobs
+                if job.get("status") in ("failed", "delivery_failed", "delivery_uncertain")
             )
             planned_today = completed_today + len(jobs)
             return web.json_response({
@@ -6235,6 +6343,14 @@ class GalleryServer:
                 and video_settings["model"]
             ),
             "grok_video_api_key_configured": bool(video_settings["api_key"]),
+            # This only controls whether the detail-page video UI is shown. Keep
+            # the default enabled so existing installations retain their current
+            # behaviour when upgrading from a config without this field.
+            "video_generation_enabled": self._body_bool(
+                keys_config,
+                "video_generation_enabled",
+                True,
+            ),
             "push_channel": push_channel,
             "push_channel_local": normalize_push_channel(local_push_channel_raw) if local_push_channel_raw else "",
             "push_agent": push_agent,
@@ -6573,12 +6689,14 @@ class GalleryServer:
 
     @staticmethod
     def _display_model_name(model_name: str) -> str:
-        """Normalize stored model ids to stable gallery display labels."""
+        """Normalize provider labels while preserving concrete image model ids."""
         name = (model_name or "").strip()
         lower = name.lower()
         if lower.startswith("agnes-image-"):
             return "Agnes"
-        if "gpt-image" in lower or lower == "gpt image":
+        if lower.startswith("gpt-image-"):
+            return name
+        if lower == "gpt image":
             return "GPT Image"
         if "z-image" in lower or "gitee" in lower:
             return "Gitee"
@@ -6595,7 +6713,11 @@ class GalleryServer:
         edit_history_count = len(edit_history) if isinstance(edit_history, list) else 0
         normalized["version_count"] = len(image_versions)
         normalized["edit_history_count"] = edit_history_count
-        normalized["has_image_history"] = bool(image_versions or edit_history_count)
+        try:
+            deleted_history_count = max(0, int(normalized.get("deleted_version_count") or 0))
+        except (TypeError, ValueError):
+            deleted_history_count = 0
+        normalized["has_image_history"] = bool(image_versions or edit_history_count > deleted_history_count)
         img_file = normalized.get("image_filename", "")
         if img_file:
             for field in ("schedule", "schedule_prompt", "schedule_details"):
@@ -6615,8 +6737,12 @@ class GalleryServer:
             if meta_entry.get("source") == "hermes_api" or img_file.startswith("hermes_"):
                 normalized["source"] = "hermes_api"
                 source = "hermes_api"
-            meta_model = meta_entry.get("model_name") or meta_entry.get("model")
-            if meta_model and not normalized.get("model_name"):
+            meta_model_exact = str(meta_entry.get("model") or "").strip()
+            meta_model = str(meta_entry.get("model_name") or meta_model_exact).strip()
+            current_model = str(normalized.get("model_name") or "").strip()
+            if meta_model_exact and current_model.lower() == "gpt image":
+                normalized["model_name"] = meta_model_exact
+            elif meta_model and not current_model:
                 normalized["model_name"] = meta_model
             for field in (
                 "prompt_mode",
@@ -6728,20 +6854,10 @@ class GalleryServer:
             normalized["caption"] = ""
             normalized["caption_status"] = ""
         if self._is_legacy_generic_schedule_caption(normalized.get("caption", "")):
-            schedule_time = str(
-                normalized.get("schedule_time") or normalized.get("time") or ""
-            ).strip()
-            if schedule_time and self._parse_time_activity(schedule_time)[1]:
-                theme = self._theme_for_schedule_time(schedule_time)
-                persona = load_runtime_persona(self.config, self.data_dir)
-                repaired_caption = build_caption_fallback(
-                    theme,
-                    schedule_time=schedule_time,
-                    persona=persona,
-                )
-                if repaired_caption:
-                    normalized["caption"] = repaired_caption
-                    normalized["caption_status"] = "ready"
+            # Latest caption policy is image-grounded: do not replace an old
+            # generic caption by guessing from schedule text.
+            normalized["caption"] = ""
+            normalized["caption_status"] = ""
         if normalized.get("caption"):
             normalized["caption"] = self._clean_caption_text(normalized.get("caption", ""))
 
@@ -7324,6 +7440,12 @@ class GalleryServer:
                             keys_config["grok_video_resolution"] = normalized_video_resolution
                         else:
                             keys_config.pop("grok_video_resolution", None)
+                    if "video_generation_enabled" in body:
+                        keys_config["video_generation_enabled"] = self._body_bool(
+                            body,
+                            "video_generation_enabled",
+                            True,
+                        )
                     if body.get("grok_api_key") and not self._looks_masked_key(body.get("grok_api_key")):
                         keys_config["grok_api_key"] = str(body["grok_api_key"]).strip()
                     if "appearance" in body:
@@ -8362,22 +8484,33 @@ class GalleryServer:
             return False
 
     def _preferred_xiaohongshu_identity_reference(self, current_path: str = "") -> str:
-        """Prefer the face-only crop for built-in/default XHS identity references."""
+        """Prefer the face-only crop for built-in/default XHS identity references.
+
+        Identity must stay on the character face ref. Never fall back to random
+        style bases (sweet/girly/cool) — those are outfit mood refs, not faces.
+        """
         current_path = str(current_path or "").strip()
         default_filenames = set(DEFAULT_STYLE_REFERENCE_FILES.values())
         should_use_face_crop = not current_path or os.path.basename(current_path) in default_filenames
         if not should_use_face_crop:
             return current_path
 
+        # 1) dedicated face-only crop
         for base_dir in (self.reference_dir, self.app_reference_dir):
             candidate = self._safe_reference_path(base_dir, XIAOHONGSHU_DEFAULT_FACE_REFERENCE_FILE)
             if candidate and os.path.isfile(candidate) and self._is_reference_image_file(candidate):
                 return candidate
 
-        if current_path:
+        # 2) stable character face (reference_face.jpg), not style bases
+        for base_dir in (self.reference_dir, self.app_reference_dir):
+            candidate = self._safe_reference_path(base_dir, "reference_face.jpg")
+            if candidate and os.path.isfile(candidate) and self._is_reference_image_file(candidate):
+                return candidate
+
+        # 3) keep an explicit non-style current path if caller already provided one
+        if current_path and os.path.basename(current_path) not in default_filenames:
             return current_path
-        fallback = self._select_default_custom_reference_sync()
-        return str(fallback.get("path") or "").strip()
+        return ""
 
     def _iter_uploaded_refs(self) -> list[dict]:
         refs = []
@@ -8512,6 +8645,22 @@ class GalleryServer:
                 if local_path and self._is_reference_image_file(local_path):
                     return local_path
         return ""
+
+    async def handle_reference_size(self, request: web.Request):
+        """Read source dimensions only from the allowed gallery/reference roots."""
+        path = self._resolve_reference_image(request.query.get("ref", ""), allow_any_path=True)
+        if not path:
+            return web.json_response({"error": "invalid_ref_image"}, status=400)
+        try:
+            width, height = await asyncio.get_running_loop().run_in_executor(
+                None, reference_image_dimensions, path,
+            )
+        except ValueError as exc:
+            return web.json_response({"error": "invalid_ref_image", "message": str(exc)}, status=400)
+        return web.json_response(
+            {"width": width, "height": height, "size": f"{width}x{height}"},
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def handle_ref_list(self, request: web.Request):
         """返回参考图列表（内置底模 + 用户上传）"""
@@ -10248,8 +10397,7 @@ class GalleryServer:
         except XiaohongshuError as exc:
             return self._xiaohongshu_error_response(exc)
 
-        previous_enabled = self.xiaohongshu_schedule_enabled()
-        enabled = previous_enabled
+        enabled = self.xiaohongshu_schedule_enabled()
         if "enabled" in body:
             enabled_raw = body.get("enabled")
             enabled = (
@@ -10272,9 +10420,22 @@ class GalleryServer:
                     else str(prefer_raw or "").strip().lower() in {"1", "true", "yes", "on"}
                 )
             state["updated_at"] = now_text
-            if not enabled:
-                state["last_error"] = ""
-                state["last_error_at"] = ""
+            # Preference-only saves should not keep showing a stale selection error.
+            # Fresh selection errors are written later by ensure_xiaohongshu_schedule_reference.
+            if (not enabled) or ("enabled" in body) or ("prefer_creators" in body):
+                if not (
+                    str(body.get("manual_reference_url") or "").strip()
+                    or (
+                        (
+                            body.get("refresh")
+                            if isinstance(body.get("refresh"), bool)
+                            else str(body.get("refresh") or "").strip().lower() in {"1", "true", "yes", "on"}
+                        )
+                        or str(body.get("keyword") or "").strip()
+                    )
+                ):
+                    state["last_error"] = ""
+                    state["last_error_at"] = ""
             return state
 
         self.xiaohongshu_schedule_store.update(_update)
@@ -10303,16 +10464,26 @@ class GalleryServer:
                 return self._xiaohongshu_error_response(exc)
             return web.json_response(self.xiaohongshu_schedule_state(schedule_date))
 
-        if enabled:
+        # Settings only persists the global default. Real XHS outfit selection
+        # happens later during schedule / theme-day generation, so the toggle
+        # stays snappy and never hangs the settings UI.
+        # Optional explicit refresh remains available for day-scoped callers.
+        refresh_raw = body.get("refresh")
+        refresh = (
+            refresh_raw
+            if isinstance(refresh_raw, bool)
+            else str(refresh_raw or "").strip().lower() in {"1", "true", "yes", "on"}
+        )
+        manual_query = str(body.get("keyword") or "").strip()
+        if enabled and (refresh or manual_query):
             daily = self._xiaohongshu_schedule_daily_entry(schedule_date)
-            manual_query = str(body.get("keyword") or "").strip()
             if manual_query:
                 daily = dict(daily or {})
                 daily["xiaohongshu_search_query"] = manual_query[:80]
             await self.ensure_xiaohongshu_schedule_reference(
                 schedule_date,
                 daily,
-                force=bool(body.get("refresh")) or not previous_enabled,
+                force=True,
             )
         return web.json_response(self.xiaohongshu_schedule_state(schedule_date))
 
@@ -11314,6 +11485,12 @@ class GalleryServer:
                 self._metadata_gallery_entry(img_id, meta),
                 metadata,
             )
+        # Keep the same before/after view when a card's details are refreshed.
+        for grouped in self._load_all_entries():
+            if grouped.get("image_filename") == img_id:
+                if grouped.get("image_comparison"):
+                    payload["image_comparison"] = grouped["image_comparison"]
+                break
         payload["has_prompt"] = bool(str(payload.get("prompt") or ""))
         return web.json_response(payload)
 
@@ -17263,12 +17440,18 @@ JSON 格式：
                 body.get("aspect", ""),
                 body.get("resolution", ""),
             )
+            if str(body.get("size_mode", "")).strip().lower() == "auto":
+                size = ""  # Ignore stale manual dimensions in automatic mode.
             shot_type = normalize_custom_shot_type(body.get("shot_type", ""))
             pure_raw = body.get("pure", False)
             if isinstance(pure_raw, str):
                 pure = pure_raw.strip().lower() in {"1", "true", "yes", "on"}
             else:
                 pure = bool(pure_raw)
+            requested_model = str(body.get("model") or body.get("image_model") or body.get("gpt_model") or "").strip().lower()
+            qwen_requested = requested_model in {"qwen", "qwen-image-2.1", "qwen-image-2.1-q8_0"} or str(body.get("engine", "")).lower() == "qwen"
+            if qwen_requested:
+                pure = True  # Raw editing instructions; a user-selected reference is mandatory.
             raw_ref_image = body.get("ref_image", "")
             raw_ref_images = body.get("ref_images") or body.get("references") or []
             if isinstance(raw_ref_images, str):
@@ -17291,6 +17474,10 @@ JSON 格式：
                     continue
                 seen_raw.add(token)
                 unique_raw.append(token)
+            if qwen_requested and not unique_raw:
+                return web.json_response({"error": "qwen_reference_required", "message": "Qwen 只支持图生图，请先选择或上传参考图。"}, status=400)
+            if qwen_requested and len(unique_raw) > 2:
+                return web.json_response({"error": "qwen_too_many_references", "message": "WIND 12GB 当前最多接收两张参考图，不会忽略多余图片。"}, status=400)
             resolved_pairs = []
             for token in unique_raw:
                 resolved = self._resolve_reference_image(token, allow_any_path=True)
@@ -17319,9 +17506,18 @@ JSON 格式：
                     identity_paths[0] if identity_paths else ""
                 )
                 if identity_paths:
-                    identity_paths[0] = preferred_identity or identity_paths[0]
+                    identity_paths = [preferred_identity] + [
+                        self._preferred_xiaohongshu_identity_reference(path)
+                        for path in identity_paths[1:]
+                    ]
                 elif preferred_identity:
                     identity_paths.append(preferred_identity)
+
+                if not any(identity_paths):
+                    return web.json_response(
+                        {"error": "missing_identity_reference", "message": "请先上传角色身份参考图。"},
+                        status=400,
+                    )
 
                 resolved_refs = [xhs_path]
                 for identity_path in identity_paths:
@@ -17350,6 +17546,11 @@ JSON 格式：
                 ref_image = str(selected_reference.get("path") or "").strip()
                 if ref_image:
                     resolved_refs = [ref_image]
+            if not qwen_requested:
+                try:
+                    size = resolve_reference_output_size(size, ref_image)
+                except ValueError as exc:
+                    return web.json_response({"error": "invalid_ref_image", "message": str(exc)}, status=400)
             api_source = self._normalize_api_source(
                 body.get("api_source"),
                 body.get("source"),
@@ -17369,13 +17570,13 @@ JSON 格式：
                     api_source = "hermes"
             api_caption = self._request_caption(body)
             api_description = self._request_outfit_description(body)
-            if api_source == "hermes":
+            if api_source == "hermes" and not qwen_requested:
                 api_description = await self._normalize_hermes_display_description(
                     api_description,
                     user_prompt,
                     "自定义生图",
                 )
-            image_model = self._normalize_image_model_id(body.get("model") or body.get("image_model") or body.get("gpt_model"))
+            image_model = "qwen-image-2.1-Q8_0" if qwen_requested else self._normalize_image_model_id(body.get("model") or body.get("image_model") or body.get("gpt_model"))
             raw_image_model = str(body.get("model") or body.get("image_model") or body.get("gpt_model") or "").strip()
             if raw_image_model and not image_model and raw_image_model.lower() not in {"default", "auto", "current"}:
                 return web.json_response({"error": "invalid_image_model"}, status=400)
@@ -17858,7 +18059,7 @@ JSON 格式：
             logger.error(f"Sync picxazz favorites error: {e}")
             return web.json_response({"error": str(e)}, status=500)
 
-    def _load_all_entries(self) -> list:
+    def _load_all_entries(self, group_edits: bool = True) -> list:
         """加载所有条目（按 image_filename 去重，包含日期 key 条目用于日程共享）
 
         使用基于文件签名的缓存避免每次请求都重新读取 JSON 和扫描文件系统
@@ -17880,7 +18081,9 @@ JSON 格式：
             cached_entries = self._gallery_entries_cache.get("entries")
             if cached_entries is not None:
                 logger.debug("Gallery entries cache hit (signature match)")
-                return list(cached_entries)
+                cached = list(cached_entries)
+                metadata = self._load_image_metadata()
+                return group_qwen_edits(cached, metadata, self.image_dir) if group_edits else cached
 
         # 签名变化，重新加载
         logger.debug("Gallery entries cache miss, reloading from disk")
@@ -17927,12 +18130,13 @@ JSON 格式：
                 entry = self._metadata_gallery_entry(img_file, meta)
                 result.append(self._normalize_entry_display(entry, metadata))
 
-            # 更新缓存
+            # 更新缓存（缓存原始条目；按调用需要再组织 Qwen 编辑历史）。
             self._gallery_entries_cache = {
                 "signature": signature_value,
                 "entries": list(result),
             }
-            return result
+            return group_qwen_edits(result, metadata, self.image_dir) if group_edits else result
+
         except Exception as e:
             logger.error(f"Load entries error: {e}")
             return []
@@ -18353,14 +18557,21 @@ JSON 格式：
         persist_metadata: bool = True,
         filename_prefix: str = "hermes",
         classify_style: bool = True,
+        seed: Optional[int] = None,
+        steps: int = 25,
+        ref_images: Optional[list] = None,
     ) -> Optional[dict]:
         """Run a pure image-generation request outside the aiohttp event loop."""
         gallery_managed = not str(output_dir or "").strip()
+        image_spool = getattr(self, "image_spool", None)
+        image_spool_dir = str(getattr(self, "image_spool_dir", "") or "").strip()
+        use_spool = bool(gallery_managed and image_spool is not None and image_spool_dir)
+        default_target_dir = image_spool_dir if use_spool else getattr(self, "image_dir", "")
         target_dir = os.path.abspath(os.path.expanduser(
-            output_dir or self.image_spool_dir
+            output_dir or default_target_dir
         ))
-        if gallery_managed:
-            storage_ready, storage_error = self.image_spool.storage_status()
+        if use_spool:
+            storage_ready, storage_error = image_spool.storage_status()
         else:
             storage_ready, storage_error = image_storage_status({}, target_dir)
         if not storage_ready:
@@ -18377,12 +18588,22 @@ JSON 格式：
             from generate_gptimage import _generate_via_direct_gpt
             from generate_gptimage import GPTIMAGE_DIRECT_MODEL
             model_name = GPTIMAGE_DIRECT_MODEL
+            size = resolve_reference_output_size(size, ref_image)
             result = _generate_via_direct_gpt(
                 prompt,
                 ref_image=ref_image or None,
                 size=size,
                 request_info=request_info,
             )
+        elif engine == "qwen":
+            from generate_qwen import generate_image_bytes, MODEL_NAME
+            if not ref_image and not ref_images:
+                raise ValueError("Qwen 只支持图生图，必须提供参考图。")
+            ref_image = ref_image or ref_images[0]
+            model_name = MODEL_NAME
+            classify_style = False
+            result = generate_image_bytes(prompt, size=size, request_info=request_info, seed=seed, steps=steps,
+                                          ref_image=ref_image, ref_images=ref_images)
         elif engine == "gitee":
             from generate_gitee import generate_image_bytes
             from generate_gitee import MODEL_NAME
@@ -18453,6 +18674,10 @@ JSON 格式：
             "fallback_from": "",
             "fallback_to": "",
         }
+        if engine == "qwen":
+            meta_entry.update({key: request_info[key] for key in ("comfy_prompt_id", "resolved_size", "seed", "steps", "quantization", "text_encoder", "ref_images", "reference_count", "reference_sha256", "upstream_references", "size_policy") if key in request_info})
+            meta_entry["size"] = request_info.get("resolved_size", size)
+            meta_entry["engine"] = "qwen"
         selected_reference = self._wardrobe_reference_for_value(ref_image)
         if selected_reference:
             meta_entry["selected_reference"] = selected_reference
@@ -18469,7 +18694,7 @@ JSON 格式：
                 pass
             return None
 
-        if gallery_managed:
+        if use_spool:
             created = datetime.fromtimestamp(created_at, configured_timezone(self.config))
             queue_entry = {
                 **meta_entry,
@@ -18508,7 +18733,19 @@ JSON 格式：
             "height": height,
             "file_size_bytes": meta_entry.get("file_size_bytes", 0),
             "selected_reference": selected_reference,
+            **({"comfy_prompt_id": request_info.get("comfy_prompt_id"), "resolved_size": request_info.get("resolved_size"), "requested_size": size or "auto", "seed": request_info.get("seed"), "reference_count": request_info.get("reference_count"), "ref_images": request_info.get("ref_images"), "size_policy": request_info.get("size_policy")} if engine == "qwen" else {}),
         }
+
+    async def handle_qwen_health(self, request: web.Request):
+        try:
+            zhuzhu_dir = os.path.join(os.path.dirname(__file__), "zhuzhu")
+            if zhuzhu_dir not in sys.path:
+                sys.path.insert(0, zhuzhu_dir)
+            from generate_qwen import health
+            payload = await asyncio.get_running_loop().run_in_executor(None, health)
+            return web.json_response(payload)
+        except Exception as exc:
+            return web.json_response({"status": "unavailable", "engine": "qwen", "error": str(exc)}, status=503)
 
     async def handle_hermes_text_to_image(self, request: web.Request):
         """Hermes 纯文生图 API（不注入 persona）"""
@@ -18535,6 +18772,8 @@ JSON 格式：
 
             engine = str(body.get("engine", "gptimage") or "gptimage").strip().lower()
             size = str(body.get("size", "") or "").strip()
+            if engine == "qwen":
+                return web.json_response({"error": "qwen_img2img_only", "message": "Qwen 已改为仅图生图，请使用 /api/hermes/image-to-image 并提供参考图。"}, status=400)
             if engine not in {"gptimage", "gitee"}:
                 logger.warning(
                     "Hermes image API call rejected: request=%s mode=text-to-image "
@@ -18552,9 +18791,7 @@ JSON 格式：
             )
             caption = self._request_caption(body)
             display_outfit = await self._normalize_hermes_display_description(
-                self._request_outfit_description(body),
-                prompt,
-                "文生图",
+                self._request_outfit_description(body), prompt, "文生图",
             )
 
             loop = asyncio.get_running_loop()
@@ -18595,6 +18832,53 @@ JSON 格式：
             )
             return web.json_response({"error": str(e)}, status=500)
 
+    async def _handle_qwen_image_to_image(self, body):
+        zhuzhu_dir = os.path.join(os.path.dirname(__file__), "zhuzhu")
+        if zhuzhu_dir not in sys.path:
+            sys.path.insert(0, zhuzhu_dir)
+        from generate_qwen import QwenError, MAX_REFERENCES, validate_settings, reference_paths
+        try:
+            prompt = str(body.get("prompt") or "").strip()
+            seed, steps = validate_settings(prompt, body.get("seed"), body.get("steps", 25))
+            extras = body.get("ref_images") or body.get("references") or []
+            if isinstance(extras, str):
+                extras = [extras]
+            if not isinstance(extras, list):
+                return web.json_response({"error": "invalid_ref_images"}, status=400)
+            raw_refs = [body.get("ref_image")] + list(extras)
+            raw_refs.extend(body.get(key) for key in ("ref_image_2", "face_ref", "face_image", "identity_ref"))
+            paths = []
+            for raw in raw_refs:
+                if not raw:
+                    continue
+                path = self._resolve_reference_image(str(raw), allow_any_path=True)
+                if not path:
+                    return web.json_response({"error": "invalid_ref_image", "message": "请选择画廊图片或先上传参考图。"}, status=400)
+                if path not in paths:
+                    paths.append(path)
+            if not paths:
+                return web.json_response({"error": "qwen_reference_required", "message": "Qwen 只支持图生图，必须提供参考图。"}, status=400)
+            if len(paths) > MAX_REFERENCES:
+                return web.json_response({"error": "qwen_too_many_references"}, status=400)
+            reference_paths(paths[0], paths)
+            result = await asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda: self._run_hermes_image_generation(
+                    "qwen", prompt, size=str(body.get("size") or "auto"), ref_image=paths[0], ref_images=paths,
+                    seed=seed, steps=steps, caption=self._request_caption(body),
+                    display_outfit=str(self._request_outfit_description(body) or "").strip(),
+                ),
+            )
+            if not result:
+                return web.json_response({"error": "generate_failed"}, status=500)
+            logger.info("Hermes Qwen image-to-image succeeded: file=%s refs=%s task=%s", result.get("filename"), len(paths), result.get("comfy_prompt_id"))
+            return web.json_response(result)
+        except (ValueError, TypeError, OSError) as exc:
+            return web.json_response({"error": "invalid_qwen_image_request", "message": str(exc)}, status=400)
+        except QwenError as exc:
+            logger.error("Qwen image-to-image failed, no fallback: %s", exc)
+            return web.json_response({"error": "qwen_img2img_failed", "message": str(exc)}, status=502)
+
     async def handle_hermes_image_to_image(self, request: web.Request):
         """Hermes 纯图生图 API（不注入 persona）"""
         request_id = uuid.uuid4().hex
@@ -18609,6 +18893,8 @@ JSON 格式：
                     request_id,
                 )
                 return web.json_response({"error": "invalid_json"}, status=400)
+            if str(body.get("engine", "gptimage") or "gptimage").strip().lower() == "qwen":
+                return await self._handle_qwen_image_to_image(body)
             prompt = str(body.get("prompt", "") or "").strip()
             ref_image = str(body.get("ref_image", "") or "").strip()
 

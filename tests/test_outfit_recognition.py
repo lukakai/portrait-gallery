@@ -17,8 +17,8 @@ from store import ImageMetadataStore, ScheduleStore  # noqa: E402
 from web_server import GalleryServer  # noqa: E402
 
 
-class OutfitAnalysisTest(unittest.TestCase):
-    def test_analyzer_returns_compact_visible_outfit(self):
+class OutfitAnalysisTest(unittest.IsolatedAsyncioTestCase):
+    async def test_analyzer_returns_compact_visible_outfit(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             image_path = Path(tmpdir) / "portrait.png"
             Image.new("RGB", (24, 32), (220, 210, 200)).save(image_path)
@@ -28,7 +28,7 @@ class OutfitAnalysisTest(unittest.TestCase):
                     {"outfit_cn": "米色针织毛衣搭配浅色长裤，佩戴细链项链"}
                 ),
             ) as post_llm:
-                result = analyze_image_outfit({}, tmpdir, str(image_path))
+                result = await analyze_image_outfit({}, tmpdir, str(image_path))
 
         self.assertEqual("ok", result["analysis_status"])
         self.assertEqual(

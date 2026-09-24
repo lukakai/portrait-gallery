@@ -733,104 +733,12 @@ def _caption_repeats_schedule(caption: str, schedule_time: str = "") -> bool:
 
 def _personalized_caption_fallback(theme: str, persona: dict, schedule_time: str = "", schedule_date: str = "") -> str:
     character = persona.get("name") or "角色"
-    user_name = persona.get("user_name") or "你"
     activity = _caption_activity(schedule_time)
     if activity:
-        activity_key = re.sub(r"\s+", "", activity)
-        specific_templates = []
-        if any(word in activity_key for word in ("歌会", "唱歌", "情歌", "练歌", "歌曲", "吉他曲", "曲目")):
-            specific_templates.extend([
-                "这一段的节拍和换气再对一遍，先把容易卡住的地方唱顺。",
-                "节拍和换气再对一遍，这会儿只管把歌练稳。",
-                "耳返里这句还不够稳，再听清楚一点重新唱一遍。",
-            ])
-        if any(word in activity_key for word in ("直播", "开播", "设备", "妆容", "灯光", "麦克风", "麦")):
-            specific_templates.extend([
-                "灯光、麦和镜头位置得逐项确认，别漏掉影响画面的细节。",
-                "口红、眼妆和镜头位置再看一遍，眼前的小细节别漏。",
-                "设备再试一次，声音和画面都稳定了才放心。",
-            ])
-        if any(word in activity_key for word in ("厨房", "牛排", "奶茶", "做饭", "晚餐", "甜点", "午餐", "早餐", "牛奶", "松饼")):
-            specific_templates.extend([
-                "火候得盯紧一点，手上这一份不能在最后几分钟出岔子。",
-                "味道再确认一下，这会儿先不让锅里的节奏乱掉。",
-                "这一步按顺序做完，关键火候可不能分心。",
-            ])
-        if any(word in activity_key for word in ("电脑", "游戏", "速通", "Live2D", "平板", "建模", "耳机")):
-            specific_templates.extend([
-                "卡住的地方拆开看一遍，先把这一屏的问题理清楚。",
-                "这个细节再核对一遍，当前这一步不能含糊。",
-                "先解决屏幕上最麻烦的部分，其他问题一个个来。",
-            ])
-        if any(word in activity_key for word in ("动漫", "新番", "追番", "电视", "沙发", "抱枕")):
-            specific_templates.extend([
-                "抱枕放顺手一点，这段正到关键处，可别漏掉台词。",
-                "这一集正看到关键处，先把注意力留在剧情里。",
-                "这段信息量有点大，还是认真看完再想前面的伏笔。",
-            ])
-        if any(word in activity_key for word in ("床", "睡", "护肤", "洗澡", "被窝", "枕头", "晚安")):
-            specific_templates.extend([
-                "洗漱和护理慢慢做好，今天紧绷的劲儿也该放下来了。",
-                "这会儿不赶时间，先把当前的休息节奏安顿好。",
-                "枕头和被子整理舒服一点，躺下就不想再折腾了。",
-            ])
-        if any(word in activity_key for word in ("街", "散步", "路灯", "公园", "出门", "逛")):
-            specific_templates.extend([
-                "脚步放慢一点，正好把沿路没留意到的地方看清楚。",
-                "人多的地方先绕开，按自己的节奏继续走。",
-                "边走边留意脚下，这段路不用赶，舒服最重要。",
-            ])
-        if any(word in activity_key for word in ("阳台", "摇椅", "小憩", "打盹", "薄毯", "沙发", "抱枕", "发呆")):
-            specific_templates.extend([
-                "毯子盖好一点，这一小会儿什么都不做也没关系。",
-                "呼吸慢下来，这会儿只需要让自己放松一点。",
-                "靠稳一点，难得有这一小段空闲，先好好歇会儿。",
-            ])
-        if any(word in activity_key for word in ("整理房间", "房间", "浇水", "多肉", "植物")):
-            specific_templates.extend([
-                "这盆的水量和叶片状态得看仔细，别一不小心浇多了。",
-                "手边这一块慢慢整理，先让眼前清爽起来。",
-                "正在处理的东西先分好类，别让桌面越理越乱。",
-            ])
-        if any(word in activity_key for word in ("炭笔", "线稿", "素描", "勾勒", "速写", "画稿", "草图")):
-            specific_templates.extend([
-                "炭笔的轻重再收一点，人物动作线得先抓准，细节可以慢慢补。",
-                "这组动态线还不够松，先用几笔把重心和转折找出来。",
-                "线稿别急着画满，先确认人物的重心和动作方向有没有跑掉。",
-            ])
-
-        selection_words = ("挑选", "采摘", "选出")
-        produce_words = (
-            "小番茄", "番茄", "迷迭香", "果蔬", "香草", "蔬菜", "水果",
-            "花材", "花朵", "枝叶", "菜园", "果园",
-        )
-        if (
-            any(word in activity_key for word in selection_words)
-            and any(word in activity_key for word in produce_words)
-        ):
-            if "番茄" in activity_key and "迷迭香" in activity_key:
-                specific_templates = [
-                    "小番茄要挑颜色匀、没有磕碰的，迷迭香也得选枝叶精神一点的。",
-                    "先看看小番茄表皮有没有碰伤，迷迭香要挑叶子完整、香气清爽的。",
-                    "番茄和迷迭香都别随手拿，颜色、香气和枝叶状态得一一看过。",
-                ]
-            else:
-                focus = _caption_activity_focus(activity)
-                specific_templates = [
-                    f"{focus}得看清新鲜度和状态，蔫掉或磕碰的可不能混进去。",
-                    f"{focus}不能只看第一眼，颜色、气味和完整度都得过一遍。",
-                    f"{focus}慢一点比较，挑到状态最好的才放心。",
-                ]
-
-        focus = _caption_activity_focus(activity)
-        generic_templates = [
-            f"{focus}，得慢一点，我想把手边这些细节逐个看清楚。",
-            f"{focus}，不能太赶，先把最容易出错的地方顾好。",
-            f"{focus}，先照自己的节奏来，别漏了眼前的小细节。",
-            f"{focus}，再仔细一点，做稳了心里才踏实。",
-        ]
-        templates = specific_templates or generic_templates
-        return _shorten_caption(_caption_pick(templates, theme, schedule_time, character, user_name), 72)
+        # A schedule describes intent, not necessarily what the generated image
+        # actually contains. Fabricating copy from it can create a mismatched
+        # gallery card, so scheduled captions fail closed when vision is absent.
+        return ""
     templates = {
         "morning": f"{character}想先把早餐和出门前的小事处理好，别一早就手忙脚乱。",
         "noon": f"{character}准备先吃点东西，再看看下午还有哪些安排。",
@@ -890,7 +798,11 @@ def _caption_is_mostly_chinese(caption: str) -> bool:
     return True
 
 
-def _caption_rejection_reason(caption: str, schedule_time: str = "") -> str:
+def _caption_rejection_reason(
+    caption: str,
+    schedule_time: str = "",
+    image_grounded: bool = False,
+) -> str:
     caption = repair_mojibake_text(caption)
     if not caption:
         return "empty"
@@ -901,7 +813,10 @@ def _caption_rejection_reason(caption: str, schedule_time: str = "") -> str:
         ("instruction_leak", _caption_has_instruction_leak(caption)),
         ("reader_address", _caption_addresses_reader(caption, schedule_time)),
         ("tone_problem", _caption_has_tone_problem(caption, schedule_time)),
-        ("schedule_conflict", _caption_conflicts_with_schedule(caption, schedule_time)),
+        (
+            "schedule_conflict",
+            not image_grounded and _caption_conflicts_with_schedule(caption, schedule_time),
+        ),
         ("gallery_record", _caption_is_gallery_record(caption)),
         ("repeat_schedule", _caption_repeats_schedule(caption, schedule_time)),
         ("generic_template", _caption_is_generic_template(caption)),
@@ -1037,12 +952,15 @@ def _caption_has_tone_problem(caption: str, schedule_time: str = "") -> bool:
 
 def _caption_is_generic_template(caption: str) -> bool:
     text = re.sub(r"\s+", "", str(caption or ""))
-    old_fallback_markers = (
-        "把注意力放回当前动作", "先不让思绪跑远",
-        "先把眼前这件事认真做好", "现在只管手上这一项",
-        "眼前这一步做稳就好",
+    vague_markers = (
+        "先把眼前这件事",
+        "现在只管手上这一项",
+        "把注意力放回当前动作",
+        "眼前这一步做稳",
+        "不让思绪跑远",
+        "按自己的节奏慢慢来",
     )
-    if any(marker in text for marker in old_fallback_markers):
+    if any(marker in text for marker in vague_markers):
         return True
     markers = ("刚刚", "拍下这一刻", "穿搭和心情", "分享给")
     return sum(1 for marker in markers if marker in text) >= 3
@@ -1670,7 +1588,10 @@ def sync_to_gallery(path: str, filename: str, theme: str, style: Optional[str] =
         style_name = str(daily_context.get("outfit_style") or style_name).strip() or style_name
     full_outfit = str(daily_context.get("outfit") or "").strip()
     outfit_value = full_outfit or f"风格：{style_name} 穿搭：{outfit_desc}"
-    caption_value = _best_caption(caption, daily_context.get("caption"))
+    # A whole-day plan caption is not evidence of what this individual image
+    # contains. If visual captioning failed (or was not requested), keep the
+    # image caption empty for every source instead of fabricating a match.
+    caption_value = _best_caption(caption)
 
     entry = {
         "id": filename,
@@ -1903,26 +1824,22 @@ def build_caption(theme: str, img_b64: Optional[str] = None, img_mime: str = "im
     persona = _runtime_persona()
     character = persona.get("name") or "角色"
     user_name = persona.get("user_name") or "用户"
-    caption_voice = (
-        "自然、口语、具体，像自己此刻心里的真实念头；只讲当下正在做的事，不安排、不预告下一步，不撒娇、不营业、不对任何人说话"
-        if activity
-        else _caption_voice_hint(persona)
-    )
+    caption_voice = _caption_voice_hint(persona)
     address_rule = (
         "这是她自己的心里小计划，不是在对读者说话；不要称呼读者，不要写“主人/你/他/等你来看/给你看”等互动句，也不要写性感、诱惑、勾人、被谁看见。"
         if activity
         else f"读者称呼“{user_name}”，可以自然亲近但不要写成固定营业话术。"
     )
-    next_schedule_rule = "只写当下正在做的事和此刻心里的想法，不要安排、预告或编造接下来的计划。"
     system_msg = (
         f"你正在以“{character}”的口吻，为刚拍的照片写一句自然的小心思。{address_rule}"
-        f"下面的口吻只作为说话习惯参考，不要为了风格写得文艺或矫饰：{caption_voice}。"
-        "小心思要像她当时脑子里冒出来的普通念头：手上这件事怎么安排、有什么小担心或小期待。"
-        "可以自然带一点语气词，但整体要口语、具体、轻松，不要故意可爱、不要像朋友圈文案。"
+        f"说话习惯参考：{caption_voice}。"
+        "先观察照片，再写她当时脑子里自然冒出来的一句念头。"
+        "正文必须落到至少一个照片中清楚可见的具体细节，例如物体、动作、姿态、食物或环境。"
+        "日程只用于辅助理解场景；如果日程与照片不一致，以照片为准，不要补写照片中看不见的东西。"
+        "在可见细节上带一点具体感受、在意或期待，保持口语、轻松，不要故意可爱、不要像朋友圈文案。"
         "但不要直接复述、罗列或解释 SOUL、人设、身份、关系定义或性格设定原文，只用它来决定说话的口吻。"
-        "如果提供了具体日程，必须严格贴合该时间、地点和活动，不要写与日程冲突的起床、被窝、睡前等内容。"
-        f"{next_schedule_rule}"
-        "内容只聚焦当下正在做的动作和此刻心里的想法，不要安排下一步计划，也不要只写景物、光线、心情或穿搭点评。"
+        "不要写下一项日程，也不要只写抽象心情或穿搭点评。"
+        "禁止写“先把眼前这件事”“只管手上这一项”“当前动作”“不让思绪跑远”“按自己的节奏慢慢来”等空泛套话。"
         "不要复述当前日程原句，不要写“刚刚X时拍下这一刻，想把穿搭和心情分享给Y”这类模板句。"
         "禁止使用“留了一张”“放进画廊”“收进画廊”“现场感”“不能不存”等记录/收藏话术。"
         "禁止文艺腔、散文腔和景物隐喻；不要写“水珠、叶尖、心情被擦亮、像被阳光揉、温柔照顾、书签、光落下来”等表达。"
@@ -1933,7 +1850,7 @@ def build_caption(theme: str, img_b64: Optional[str] = None, img_mime: str = "im
         "绝对不要在末尾加「网页版」「查看详情」「点击查看」等任何引导性后缀。"
     )
 
-    if img_b64 and not activity:
+    if img_b64:
         try:
             img_data = base64.b64decode(img_b64)
             img = Image.open(io.BytesIO(img_data))
@@ -1949,11 +1866,11 @@ def build_caption(theme: str, img_b64: Optional[str] = None, img_mime: str = "im
             img_b64 = None
 
     text_user_content = (
-        f"当前日程：{scene}。请写一条短小心思，像当时心里真实想的一句话，"
-        "具体到正在做的事和此刻的感受；不要提下一步安排，不要文艺比喻。只给最终中文正文，不要复述本条指令。"
+        f"日程背景：{scene}。请先观察照片，以照片中明确可见的细节为依据写小心思；"
+        "日程与照片冲突时以照片为准。只给最终中文正文，不要复述本条指令。"
     )
     request_variants: list[tuple[str, object]] = []
-    if img_b64 and not activity:
+    if img_b64:
         request_variants.append((
             "image",
             [
@@ -1961,6 +1878,9 @@ def build_caption(theme: str, img_b64: Optional[str] = None, img_mime: str = "im
                 {"type": "text", "text": f"这是{character}刚拍的照片。{text_user_content}"},
             ],
         ))
+    if require_image and not img_b64:
+        print("[caption] visual caption unavailable: image required", file=sys.stderr)
+        return ""
     if not require_image:
         request_variants.append(("text", text_user_content))
 
@@ -2026,7 +1946,11 @@ def build_caption(theme: str, img_b64: Optional[str] = None, img_mime: str = "im
                             file=sys.stderr,
                         )
                         continue
-                    rejection_reason = _caption_rejection_reason(caption, schedule_time)
+                    rejection_reason = _caption_rejection_reason(
+                        caption,
+                        schedule_time,
+                        image_grounded=mode == "image",
+                    )
                     if rejection_reason:
                         print(
                             f"[caption] llm caption rejected: model={model} mode={mode} attempt={attempt}/{attempts} reason={rejection_reason} text={caption[:100]}",

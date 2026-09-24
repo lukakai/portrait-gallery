@@ -26,7 +26,11 @@ from apscheduler.events import EVENT_JOB_MISSED
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from data import DailyEntry
-from delivery import is_ambiguous_delivery_timeout
+from delivery import (
+    DELIVERY_UNCERTAIN_ERROR,
+    is_ambiguous_delivery_timeout,
+    is_delivery_uncertain_error,
+)
 from scheduler import DailyScheduler
 from image_gen import ImageGenerator
 from image_spool import ImageSpool
@@ -63,7 +67,7 @@ from outfit_plan_edit import (
 from web_server import GalleryServer
 from store import ImageMetadataStore, ScheduleStore
 from text_repair import repair_mojibake_text
-from zhuzhu.core import build_caption_fallback, build_caption_for_image
+from zhuzhu.core import build_caption_for_image
 from characters import (
     LOCAL_CHARACTER_SOURCE,
     build_character_image_prompt,
@@ -136,6 +140,7 @@ REFERENCE_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 REFERENCE_METADATA_KEYS = ("id", "filename", "url", "label", "prompt", "source", "selection_mode", "selection_reason")
 TODAY_SCHEDULE_REFERENCE_MODE = "today_schedule"
 LOG_RETENTION_DAYS = 3
+LOG_ROTATE_WARN_INTERVAL_SECONDS = 300
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 ACCESS_LOG_RE = re.compile(
     r'"(?P<method>[A-Z]+)\s+(?P<path>\S+)\s+HTTP/[^"]+"\s+(?P<status>\d{3})'
@@ -199,6 +204,36 @@ def _stream_targets_path(stream, path: str) -> bool:
         return False
 
 
+class _ResilientTimedRotatingFileHandler(TimedRotatingFileHandler):
+    """Rotate logs without raising when the log file cannot be renamed.
+
+    On macOS, a service running under a launchd context may lose permission to
+    rename files on an external volume (TCC). Rotation failure must not turn
+    every log record into a traceback, so it stays quiet and keeps appending to
+    the current log file instead.
+    """
+
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except OSError as exc:
+            # FileHandler.emit will reopen the base file after this returns.
+            # Keep normal write errors on the standard logging error path.
+            self._warn_rotate_failure(exc)
+            self.rolloverAt = self.computeRollover(int(time.time()))
+
+    def _warn_rotate_failure(self, exc):
+        now = time.monotonic()
+        if now - getattr(self, "_last_rotate_warning", 0.0) < LOG_ROTATE_WARN_INTERVAL_SECONDS:
+            return
+        self._last_rotate_warning = now
+        sys.stderr.write(
+            f"{datetime.now().isoformat()} [WARNING] 日志轮转失败，继续写入当前日志文件: "
+            f"{type(exc).__name__}: {exc}\n"
+        )
+        sys.stderr.flush()
+
+
 def _cleanup_old_log_files(log_path: str, retention_days: int = LOG_RETENTION_DAYS):
     log_dir = os.path.dirname(log_path)
     log_name = os.path.basename(log_path)
@@ -234,13 +269,14 @@ def configure_logging() -> str:
         if getattr(handler, "baseFilename", "")
     }
     if os.path.abspath(log_path) not in existing_files:
-        file_handler = TimedRotatingFileHandler(
+        file_handler = _ResilientTimedRotatingFileHandler(
             log_path,
             when="midnight",
             interval=1,
             backupCount=LOG_RETENTION_DAYS,
             encoding="utf-8",
         )
+        file_handler._last_rotate_warning = 0.0
         file_handler.setFormatter(formatter)
         file_handler.setLevel(logging.INFO)
         root_logger.addHandler(file_handler)
@@ -508,11 +544,17 @@ class PortraitGalleryApp:
             logger.warning("启动时扫描本地暂存原图失败，后台将重试: %s", exc)
         self._recover_orphaned_generated_photos()
 
-    def _track_background_task(self, task: asyncio.Task, task_name: str = "") -> None:
+    def _track_background_task(self, task: asyncio.Task | None, task_name: str = "") -> None:
         """Keep a reference to background tasks and log exceptions on completion."""
-        self._background_tasks.add(task)
+        if task is None:
+            return
+        tasks = getattr(self, "_background_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._background_tasks = tasks
+        tasks.add(task)
         def _done_callback(t: asyncio.Task):
-            self._background_tasks.discard(t)
+            tasks.discard(t)
             if t.cancelled():
                 return
             try:
@@ -1275,9 +1317,40 @@ class PortraitGalleryApp:
         theme = self.scheduler_gen._normalize_theme_day(theme_day)
         mode = str(mode or "custom").strip().lower()
         if mode == "random" or not theme:
-            # 使用 LLM 生成全新的创意主题
-            theme = await self.scheduler_gen.generate_random_theme_day()
+            recent_themes = []
+            creative_theme_generator = getattr(
+                self.scheduler_gen,
+                "generate_random_theme_day",
+                None,
+            )
+            if callable(creative_theme_generator):
+                # Keep the local LLM-driven creative theme pipeline when available.
+                theme = await creative_theme_generator()
+            else:
+                # Upstream fallback: avoid recently used curated themes.
+                recent_theme_loader = getattr(
+                    self.scheduler_gen,
+                    "recent_theme_days",
+                    None,
+                )
+                recent_themes = (
+                    recent_theme_loader(schedule_date, days=21)
+                    if callable(recent_theme_loader)
+                    else []
+                )
+                theme = (
+                    self.scheduler_gen.random_theme_day(recent_themes)
+                    if recent_themes
+                    else self.scheduler_gen.random_theme_day()
+                )
+
             mode = "random"
+            logger.info(
+                "随机主题日选择完成: date=%s selected=%s excluded_recent=%s",
+                schedule_date.isoformat(),
+                theme,
+                "、".join(recent_themes) or "-",
+            )
         else:
             mode = "custom"
 
@@ -1446,6 +1519,10 @@ class PortraitGalleryApp:
         has_reference = bool(ref_path or ordered_refs)
         no_auto_style = bool(pure)
         custom_ref_mode = "pure" if pure else ("reference" if has_reference else "text2img")
+        if self._engine_from_model_name(image_model) == "qwen":
+            if not has_reference:
+                raise ValueError("Qwen 只支持图生图，请先选择参考图。")
+            custom_ref_mode = "reference"
 
         filename = await self.image_gen.generate(
             generation_prompt,
@@ -2297,6 +2374,8 @@ class PortraitGalleryApp:
     @staticmethod
     def _engine_from_model_name(model_name: str) -> str:
         name = (model_name or "").strip().lower()
+        if "qwen-image-2.1" in name:
+            return "qwen"
         if "gitee" in name or "z-image" in name:
             return "gitee"
         if "gemini" in name:
@@ -3991,7 +4070,7 @@ class PortraitGalleryApp:
         if status == "sent":
             patch["delivery_sent_at"] = now_text
             patch["delivery_error"] = ""
-        elif status == "failed":
+        elif status in {"failed", "uncertain"}:
             patch["delivery_error"] = str(error or "delivery_failed")[:600]
 
         def _update(all_data):
@@ -4038,11 +4117,16 @@ class PortraitGalleryApp:
     ) -> None:
         filename = os.path.basename(str(image_path or ""))
         detail = str(error or "delivery_failed").strip() or "delivery_failed"
-        self._set_gallery_delivery_status(filename, "failed", error=detail)
+        uncertain = is_delivery_uncertain_error(detail)
+        self._set_gallery_delivery_status(
+            filename,
+            "uncertain" if uncertain else "failed",
+            error=detail,
+        )
         if not slot_key:
             return
         self._failed_photo_jobs[slot_key] = {
-            "reason": "delivery_failed",
+            "reason": "delivery_uncertain" if uncertain else "delivery_failed",
             "theme": theme,
             "time": time_text,
             "activity": activity,
@@ -4051,7 +4135,12 @@ class PortraitGalleryApp:
             "image_path": image_path,
             "caption": caption,
             "error": detail[-1200:],
-            "error_summary": "图片已生成，但发送失败；重试只会重发原图，不会重新生图",
+            "error_summary": (
+                "TG 返回超时，图片是否送达尚不确定；为避免重复已停止自动重试，"
+                "请先在 TG 确认，必要时再手动重发原图"
+                if uncertain
+                else "图片已生成，但发送失败；重试只会重发原图，不会重新生图"
+            ),
         }
         self._save_failed_photo_jobs()
 
@@ -4221,16 +4310,6 @@ class PortraitGalleryApp:
                     failed.get("theme") or self._theme_for_hour(int(time_text[:2]))
                 )
                 recovered_caption = repair_mojibake_text(meta.get("caption") or "").strip()
-                if not recovered_caption:
-                    recovered_caption = build_caption_fallback(
-                        recovered_theme,
-                        recovered_schedule_time,
-                        load_runtime_persona(self.config, self.data_dir),
-                    )
-                if not recovered_caption:
-                    recovered_caption = repair_mojibake_text(
-                        daily_entry.get("caption") or ""
-                    ).strip()
                 entry = {
                     "date": date_text,
                     "time": datetime.fromtimestamp(
@@ -4464,7 +4543,7 @@ class PortraitGalleryApp:
                     continue
                 if str(entry.get("source") or "").strip() not in SCHEDULED_PHOTO_SOURCES:
                     continue
-                if entry.get("delivery_status") in {"sending", "failed"}:
+                if entry.get("delivery_status") in {"sending", "failed", "uncertain"}:
                     continue
                 photo_time = self._slot_key_for_schedule_time(
                     str(entry.get("schedule_time") or entry.get("time") or ""),
@@ -4531,7 +4610,7 @@ class PortraitGalleryApp:
         for slot_key, failed in self._failed_photo_jobs.items():
             date_text, _, time_text = slot_key.partition(" ")
             if date_text == today_str and re.match(r'^\d{2}:\d{2}$', time_text):
-                if failed.get("reason") == "delivery_failed" or not self._check_photo_exists_for_slot(today_str, time_text):
+                if failed.get("reason") in {"delivery_failed", "delivery_uncertain"} or not self._check_photo_exists_for_slot(today_str, time_text):
                     times.add(time_text)
         return times
 
@@ -5284,22 +5363,37 @@ class PortraitGalleryApp:
             if send_ok:
                 self._set_gallery_delivery_status(filename, "sent")
                 current = self._failed_photo_jobs.get(slot_key)
-                if isinstance(current, dict) and current.get("reason") == "delivery_failed":
+                if isinstance(current, dict) and current.get("reason") in {
+                    "delivery_failed",
+                    "delivery_uncertain",
+                }:
                     self._failed_photo_jobs.pop(slot_key, None)
                     self._save_failed_photo_jobs()
                 logger.info("原图重发成功: %s image=%s", slot_key, filename)
                 return
 
             error = self._last_delivery_error or "delivery_failed"
-            self._set_gallery_delivery_status(filename, "failed", error=error)
+            uncertain = is_delivery_uncertain_error(error)
+            self._set_gallery_delivery_status(
+                filename,
+                "uncertain" if uncertain else "failed",
+                error=error,
+            )
             failed.update({
+                "reason": "delivery_uncertain" if uncertain else "delivery_failed",
                 "failed_at": self._now().isoformat(),
                 "error": error[-1200:],
-                "error_summary": "图片重发仍未送达；请恢复会话或等待限流解除后再试",
+                "error_summary": (
+                    "本次 TG 重发仍返回超时，是否送达不确定；请先在 TG 确认，"
+                    "不要连续点击重发"
+                    if uncertain
+                    else "图片重发仍未送达；请恢复会话或等待限流解除后再试"
+                ),
             })
             self._failed_photo_jobs[slot_key] = failed
             self._save_failed_photo_jobs()
-            logger.error("原图重发失败: %s image=%s error=%s", slot_key, filename, error)
+            log_fn = logger.warning if uncertain else logger.error
+            log_fn("原图重发未确认成功: %s image=%s error=%s", slot_key, filename, error)
         except Exception as exc:
             error = str(exc) or "delivery_retry_failed"
             self._set_gallery_delivery_status(filename, "failed", error=error)
@@ -5382,7 +5476,6 @@ class PortraitGalleryApp:
         """List actual pending APScheduler photo jobs for the Web UI."""
         self._expire_stale_photo_jobs()
         activity_by_time = self._today_schedule_activity_map()
-        current_schedule_times = set(activity_by_time)
         jobs = []
         today_str = self._today().isoformat()
         seen_times = set()
@@ -5403,8 +5496,6 @@ class PortraitGalleryApp:
             schedule_date = self._dynamic_job_schedule_date(job, local_run_at)
             time_text = self._dynamic_job_slot_time(job, local_run_at)
             if not time_text:
-                continue
-            if schedule_date == today_str and time_text not in current_schedule_times:
                 continue
             hour, minute = (int(part) for part in time_text.split(":", 1))
             theme = str(meta.get("theme") or "").strip()
@@ -5432,8 +5523,6 @@ class PortraitGalleryApp:
             date_text, _, time_text = slot_key.partition(" ")
             if date_text != today_str or not re.match(r'^\d{2}:\d{2}$', time_text):
                 continue
-            if time_text not in current_schedule_times:
-                continue
             if time_text in seen_times:
                 continue
             seen_times.add(time_text)
@@ -5442,7 +5531,10 @@ class PortraitGalleryApp:
             running_seconds = max(0, int(time.time() - started_at))
             stale_after = self._photo_job_stale_seconds()
             failed = self._failed_photo_jobs.get(slot_key) or {}
-            delivery_retry = failed.get("reason") == "delivery_failed"
+            delivery_retry = failed.get("reason") in {
+                "delivery_failed",
+                "delivery_uncertain",
+            }
             jobs.append({
                 "id": f"photo_backfill_{time_text.replace(':', '_')}",
                 "type": "photo",
@@ -5464,11 +5556,11 @@ class PortraitGalleryApp:
             date_text, _, time_text = slot_key.partition(" ")
             if date_text != today_str or not re.match(r'^\d{2}:\d{2}$', time_text):
                 continue
-            if time_text not in current_schedule_times:
-                continue
             delivery_failed = failed.get("reason") == "delivery_failed"
+            delivery_uncertain = failed.get("reason") == "delivery_uncertain"
+            delivery_issue = delivery_failed or delivery_uncertain
             if time_text in seen_times or (
-                not delivery_failed and self._check_photo_exists_for_slot(today_str, time_text)
+                not delivery_issue and self._check_photo_exists_for_slot(today_str, time_text)
             ):
                 continue
             seen_times.add(time_text)
@@ -5477,18 +5569,30 @@ class PortraitGalleryApp:
             jobs.append({
                 "id": f"photo_failed_{time_text.replace(':', '_')}",
                 "type": "photo",
-                "status": "delivery_failed" if delivery_failed else ("missed" if expired else "failed"),
+                "status": (
+                    "delivery_uncertain"
+                    if delivery_uncertain
+                    else ("delivery_failed" if delivery_failed else ("missed" if expired else "failed"))
+                ),
                 "theme": failed.get("theme") or self._theme_for_hour(hour),
                 "period_label": self._schedule_period_label(hour, int(time_text.split(':', 1)[1])),
                 "time": time_text,
                 "run_at": failed.get("failed_at") or self._now().isoformat(),
                 "activity": failed.get("activity") or activity_by_time.get(time_text, ""),
-                "source": "delivery_failed" if delivery_failed else ("expired" if expired else "failed"),
+                "source": (
+                    "delivery_uncertain"
+                    if delivery_uncertain
+                    else ("delivery_failed" if delivery_failed else ("expired" if expired else "failed"))
+                ),
                 "error": failed.get("error", ""),
                 "error_summary": failed.get("error_summary", "")
                 or self._summarize_photo_failure(failed.get("error", "")),
                 "image_filename": failed.get("image_filename", ""),
-                "retry_label": "重发" if delivery_failed else "重试",
+                "retry_label": (
+                    "确认重发"
+                    if delivery_uncertain
+                    else ("重发" if delivery_failed else "重试")
+                ),
             })
 
         jobs.sort(key=lambda item: item["time"])
@@ -5602,7 +5706,7 @@ class PortraitGalleryApp:
         if not slot_key:
             return {"status": "error", "message": "invalid_time"}
         failed = self._failed_photo_jobs.get(slot_key) or {}
-        if failed.get("reason") == "delivery_failed":
+        if failed.get("reason") in {"delivery_failed", "delivery_uncertain"}:
             image_path = self._photo_image_path(
                 failed.get("image_path") or failed.get("image_filename") or ""
             )
@@ -5619,8 +5723,7 @@ class PortraitGalleryApp:
                 self._mark_photo_job_inflight(slot_key)
             logger.info("手动重发已有图片: %s image=%s", time_text, os.path.basename(image_path))
             task = asyncio.create_task(self._retry_photo_delivery(slot_key, dict(failed)))
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
+            self._track_background_task(task, "photo_delivery_retry")
             return {
                 "status": "queued",
                 "action": "resend",
@@ -5685,8 +5788,7 @@ class PortraitGalleryApp:
         schedule_text_for_job = f"{time_text} {activity}".strip()
         logger.info(f"手动重试生图任务: {time_text} theme={theme} activity={activity[:30]}")
         task = asyncio.create_task(self._backfill_photo_job(theme, schedule_text_for_job, slot_key))
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        self._track_background_task(task, "photo_backfill")
         return {"status": "queued", "time": time_text, "theme": theme, "activity": activity}
 
     async def photo_job(
@@ -5854,6 +5956,8 @@ class PortraitGalleryApp:
                 caption_text = ""
                 for line in f"{result.stdout}\n{result.stderr}".split("\n"):
                     line = line.strip()
+                    if line.startswith("[caption]"):
+                        logger.warning("定时小心思生成诊断: %s", line)
                     if line.startswith("SUCCESS:"):
                         image_path = line.split("SUCCESS:", 1)[1].strip()
                     if "Synced to gallery" in line:
@@ -6015,6 +6119,11 @@ class PortraitGalleryApp:
             if openclaw_ok:
                 self._last_delivery_error = ""
                 return True
+            if is_delivery_uncertain_error(self._last_delivery_error):
+                logger.warning(
+                    "OpenClaw TG 推送结果未知；为避免重复图片，不执行 Hermes fallback"
+                )
+                return False
             logger.warning(f"OpenClaw 推送失败，尝试 Hermes fallback: channel={channel}")
 
         delivered = await self._send_to_hermes_channel(channel, image_path, caption, delivery)
@@ -6155,10 +6264,15 @@ class PortraitGalleryApp:
                 f"MEDIA:{image_path}",
                 f"{label}图片",
                 required=True,
-                assume_delivered_on_timeout=channel == "telegram",
+                stop_retry_on_ambiguous_timeout=channel == "telegram",
             )
             if not image_ok:
-                logger.error(f"{label}发送失败: 图片未送达，跳过文案发送")
+                if is_delivery_uncertain_error(self._last_delivery_error):
+                    logger.warning(
+                        f"{label}发送结果未知；为避免重复已停止自动重试，跳过文案发送"
+                    )
+                else:
+                    logger.error(f"{label}发送失败: 图片未送达，跳过文案发送")
                 if not self._last_delivery_error:
                     self._last_delivery_error = f"{channel}_image_delivery_failed"
                 return False
@@ -6250,10 +6364,10 @@ class PortraitGalleryApp:
             if channel == "telegram":
                 logger.warning(
                     "OpenClaw TG推送结果未知；为避免重复图片，"
-                    "停止 fallback 并按已送达处理"
+                    "停止 fallback 并记录为待确认"
                 )
-                self._last_delivery_error = ""
-                return True
+                self._last_delivery_error = DELIVERY_UNCERTAIN_ERROR
+                return False
             self._last_delivery_error = "openclaw_delivery_timeout"
             return False
         except Exception as e:
@@ -6269,11 +6383,11 @@ class PortraitGalleryApp:
         if channel == "telegram" and is_ambiguous_delivery_timeout(output):
             logger.warning(
                 "OpenClaw TG推送结果未知；为避免重复图片，"
-                "停止 fallback 并按已送达处理: output=%s",
+                "停止 fallback 并记录为待确认: output=%s",
                 output,
             )
-            self._last_delivery_error = ""
-            return True
+            self._last_delivery_error = DELIVERY_UNCERTAIN_ERROR
+            return False
         logger.warning(f"OpenClaw {label}推送失败: exit={result.returncode}, output={output}")
         self._last_delivery_error = output or f"openclaw_exit_{result.returncode}"
         return False
@@ -6285,7 +6399,7 @@ class PortraitGalleryApp:
         message: str,
         label: str,
         required: bool = True,
-        assume_delivered_on_timeout: bool = False,
+        stop_retry_on_ambiguous_timeout: bool = False,
     ) -> bool:
         """Run `hermes send` with outer retry/backoff for Weixin rate limits."""
         attempts = 1 + len(WECHAT_RETRY_DELAYS_SECONDS)
@@ -6315,13 +6429,13 @@ class PortraitGalleryApp:
             except subprocess.TimeoutExpired:
                 last_output = f"hermes send timed out after {WECHAT_SEND_TIMEOUT_SECONDS}s"
                 logger.warning(f"{label}发送超时: attempt={attempt_no}/{attempts}")
-                if assume_delivered_on_timeout:
+                if stop_retry_on_ambiguous_timeout:
                     logger.warning(
                         f"{label}发送结果未知；为避免重复图片，"
-                        "停止自动重试并按已送达处理"
+                        "停止自动重试并记录为待确认"
                     )
-                    self._last_delivery_error = ""
-                    return True
+                    self._last_delivery_error = DELIVERY_UNCERTAIN_ERROR
+                    return False
                 continue
             except Exception as e:
                 last_output = str(e)
@@ -6335,13 +6449,13 @@ class PortraitGalleryApp:
                 return True
 
             last_output = output or f"exit code {result.returncode}"
-            if assume_delivered_on_timeout and is_ambiguous_delivery_timeout(last_output):
+            if stop_retry_on_ambiguous_timeout and is_ambiguous_delivery_timeout(last_output):
                 logger.warning(
                     f"{label}发送结果未知；为避免重复图片，"
-                    f"停止自动重试并按已送达处理: output={last_output}"
+                    f"停止自动重试并记录为待确认: output={last_output}"
                 )
-                self._last_delivery_error = ""
-                return True
+                self._last_delivery_error = DELIVERY_UNCERTAIN_ERROR
+                return False
             if self._is_wechat_context_error(last_output):
                 log_fn = logger.error if required else logger.warning
                 log_fn(

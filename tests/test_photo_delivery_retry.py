@@ -7,13 +7,14 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, AsyncMock, patch
+from unittest.mock import AsyncMock, patch
 
 
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 sys.path.insert(0, str(APP_DIR))
 
 import main as main_module  # noqa: E402
+from delivery import DELIVERY_UNCERTAIN_ERROR  # noqa: E402
 from main import PhotoDeliveryError, PortraitGalleryApp  # noqa: E402
 from store import ImageMetadataStore, ScheduleStore  # noqa: E402
 from web_server import GalleryServer  # noqa: E402
@@ -132,12 +133,15 @@ class PhotoDeliveryRetryTest(unittest.IsolatedAsyncioTestCase):
                 [],
                 0,
                 stdout=f"SUCCESS:{image_path}\nCAPTION:原图文案\n",
-                stderr="",
+                stderr="[caption] llm caption rejected: reason=generic_template\n",
             )
 
-            with patch.object(main_module.subprocess, "run", return_value=process):
-                with self.assertRaises(PhotoDeliveryError):
-                    await app.photo_job("noon", "15:12 测试活动")
+            with self.assertLogs("portrait_gallery", level="WARNING") as logs:
+                with patch.object(main_module.subprocess, "run", return_value=process):
+                    with self.assertRaises(PhotoDeliveryError):
+                        await app.photo_job("noon", "15:12 测试活动")
+
+            self.assertTrue(any("reason=generic_template" in line for line in logs.output))
 
             slot_key = f"{app._today().isoformat()} 15:12"
             self.assertEqual("delivery_failed", app._failed_photo_jobs[slot_key].get("reason"))
@@ -148,6 +152,33 @@ class PhotoDeliveryRetryTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn(slot_key, persisted)
             entry = ScheduleStore(app.data_dir).load()["scheduled.png"]
             self.assertEqual("failed", entry.get("delivery_status"))
+
+    async def test_uncertain_telegram_delivery_is_persisted_for_confirmed_manual_resend(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app = self._make_app(Path(tmpdir))
+            app.aps = SimpleNamespace(get_jobs=lambda: [])
+            app.scheduler_gen = SimpleNamespace(_required_periods=lambda: [])
+            image_path = self._seed_image(app, "uncertain.png", "15:12")
+            slot_key = f"{app._today().isoformat()} 15:12"
+
+            app._record_photo_delivery_failure(
+                slot_key,
+                theme="noon",
+                time_text="15:12",
+                activity="测试活动",
+                image_path=str(image_path),
+                caption="原图文案",
+                error=DELIVERY_UNCERTAIN_ERROR,
+            )
+
+            failed = app._failed_photo_jobs[slot_key]
+            self.assertEqual("delivery_uncertain", failed.get("reason"))
+            self.assertIn("先在 TG 确认", failed.get("error_summary", ""))
+            entry = ScheduleStore(app.data_dir).load()[image_path.name]
+            self.assertEqual("uncertain", entry.get("delivery_status"))
+            jobs = app.list_photo_jobs()
+            self.assertEqual("delivery_uncertain", jobs[0].get("status"))
+            self.assertEqual("确认重发", jobs[0].get("retry_label"))
 
     async def test_startup_recovery_turns_pending_delivery_into_manual_resend(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -195,25 +226,15 @@ class PhotoDeliveryRetryTest(unittest.IsolatedAsyncioTestCase):
             }
             app._check_photo_exists_for_slot = lambda *_args: False
 
-            with patch.object(
-                main_module,
-                "build_caption_fallback",
-                return_value="恢复生成的小心思",
-            ) as caption_fallback:
-                app._recover_orphaned_generated_photos()
+            app._recover_orphaned_generated_photos()
 
             recovered = app._failed_photo_jobs[slot_key]
             self.assertEqual("delivery_failed", recovered.get("reason"))
             self.assertEqual(filename, recovered.get("image_filename"))
             entry = ScheduleStore(app.data_dir).load()[filename]
             self.assertTrue(entry.get("recovered_from_metadata"))
-            self.assertEqual("恢复生成的小心思", entry.get("caption"))
+            self.assertEqual("", entry.get("caption"))
             self.assertEqual("failed", entry.get("delivery_status"))
-            caption_fallback.assert_called_once_with(
-                "noon",
-                "15:12 测试活动",
-                ANY,
-            )
 
     async def test_startup_recovery_turns_interrupted_send_into_manual_resend(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -291,6 +312,7 @@ class PhotoDeliveryRetryTest(unittest.IsolatedAsyncioTestCase):
             image_dir.mkdir(parents=True, exist_ok=True)
             (image_dir / "sent.png").write_bytes(b"sent")
             (image_dir / "delivery-failed.png").write_bytes(b"failed")
+            (image_dir / "delivery-uncertain.png").write_bytes(b"uncertain")
             (image_dir / "sending.png").write_bytes(b"sending")
             today = server._today().isoformat()
             ScheduleStore(server.data_dir).save({
@@ -310,6 +332,14 @@ class PhotoDeliveryRetryTest(unittest.IsolatedAsyncioTestCase):
                     "source": "cron",
                     "delivery_status": "failed",
                 },
+                "delivery-uncertain.png": {
+                    "date": today,
+                    "schedule_time": "13:24 待确认",
+                    "image_filename": "delivery-uncertain.png",
+                    "status": "ok",
+                    "source": "cron",
+                    "delivery_status": "uncertain",
+                },
                 "sending.png": {
                     "date": today,
                     "schedule_time": "14:12 正在发送",
@@ -321,6 +351,7 @@ class PhotoDeliveryRetryTest(unittest.IsolatedAsyncioTestCase):
             })
             server.on_list_photo_jobs = lambda: [
                 {"status": "delivery_failed", "time": "12:36"},
+                {"status": "delivery_uncertain", "time": "13:24"},
                 {"status": "sending", "time": "14:12"},
                 {"status": "scheduled", "time": "15:12"},
             ]
@@ -329,9 +360,9 @@ class PhotoDeliveryRetryTest(unittest.IsolatedAsyncioTestCase):
             payload = json.loads(response.text)
 
             self.assertEqual(1, payload["completed_today"])
-            self.assertEqual(1, payload["failed_today"])
+            self.assertEqual(2, payload["failed_today"])
             self.assertEqual(2, payload["active_today"])
-            self.assertEqual(4, payload["planned_today"])
+            self.assertEqual(5, payload["planned_today"])
 
 
 if __name__ == "__main__":
