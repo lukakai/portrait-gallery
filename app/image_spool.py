@@ -70,6 +70,8 @@ class ImageSpool:
             os.path.join(self.data_dir, "image_spool_pending.json"),
             os.path.join(self.data_dir, ".image_spool_pending.lock"),
         )
+        self._last_nas_warn_at: float = 0.0
+        self._last_nas_warn_error: str = ""
 
     def storage_status(self, incoming_bytes: int = 0) -> tuple[bool, str]:
         try:
@@ -340,8 +342,15 @@ class ImageSpool:
             logger.info("Local image spool synced: %s", filename)
             return completed
         except Exception as exc:
-            self._release(filename, str(exc))
-            logger.warning("Local image spool waiting for NAS: %s (%s)", filename, exc)
+            err_text = str(exc)
+            self._release(filename, err_text)
+            now_mono = time.monotonic()
+            if err_text != self._last_nas_warn_error or (now_mono - self._last_nas_warn_at) >= 600:
+                self._last_nas_warn_error = err_text
+                self._last_nas_warn_at = now_mono
+                logger.warning("Local image spool waiting for NAS: %s (%s)", filename, exc)
+            else:
+                logger.debug("Local image spool still waiting for NAS: %s (%s)", filename, exc)
             return None
 
     def sync_pending(self, limit: int = 20) -> list[dict]:
@@ -362,7 +371,7 @@ class ImageSpool:
                 completed.append(result)
         return completed
 
-    def recover_orphans(self) -> int:
+    def recover_orphans(self, *, min_age_seconds: float = 0.0) -> int:
         """Queue local files left between atomic save and queue registration."""
         ready, _error = self.storage_status()
         if not ready:
@@ -370,14 +379,21 @@ class ImageSpool:
         queued = set(self.queue_store.load())
         metadata = ImageMetadataStore(self.data_dir).load()
         recovered = 0
+        now_ts = time.time()
         for path in sorted(Path(self.spool_dir).iterdir()):
             if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS or path.name in queued:
+                continue
+            try:
+                file_mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            if min_age_seconds > 0 and (now_ts - file_mtime) < min_age_seconds:
                 continue
             meta = metadata.get(path.name)
             meta = meta if isinstance(meta, dict) else {}
             if meta.get("precise_edit") is True:
                 continue
-            created_at = int(meta.get("created_at") or path.stat().st_mtime)
+            created_at = int(meta.get("created_at") or file_mtime)
             created = datetime.fromtimestamp(created_at, configured_timezone(self.config))
             slot_match = re.match(r"schedule_(\d{2})(\d{2})(?:_|\.)", path.name)
             schedule_time = f"{slot_match.group(1)}:{slot_match.group(2)}" if slot_match else ""

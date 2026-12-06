@@ -18,6 +18,7 @@
 - ✏️ **今日计划微调** — 今日生图计划支持双击编辑活动内容，并同步保存到当天日程和待执行任务
 - 🖼️ **Web 画廊** — 今日/全部/收藏/衣柜四 Tab，横版大卡 + 网格双布局
 - 🎀 **穿搭生成** — 自定义 prompt + 参考图 + 尺寸选择
+- 📕 **小红书穿搭收藏夹** — 把喜欢的小红书穿搭先存进画廊（不必先指定日期），新日程可从未使用的收藏里挑选并作为真实参考图；成功出图后自动移入历史，历史穿搭不再被自动选中，但可手动「再穿」
 - ⏰ **动态调度** — LLM 日程驱动，根据 HH:mm 时间动态创建一次性生图任务
 - 🔧 **REST API** — 完整 CRUD 接口，支持集成到任何 AI Agent
 
@@ -289,6 +290,49 @@ curl -X POST http://localhost:18889/api/theme-day \
 # 读取第二天已生成的主题日详情
 curl "http://localhost:18889/api/schedule-detail?date=YYYY-MM-DD"
 ```
+
+### 小红书穿搭收藏夹
+
+收藏夹是画廊内部的一个集合，只写入 `data/xiaohongshu_favorites.json` 和 `data/references/xiaohongshu_favorites/`；**不会**修改你的小红书账号收藏，也不会发布任何内容，也与「衣柜」的 `favorite_outfits.json` 完全独立。
+
+- 在「穿搭生成」的小红书搜索、日程彩蛋的主题日选图里，点图片右上角的 ♡ 即可收藏；也可在顶部「小红书」页粘贴笔记分享链接。每次收藏的是**一张具体图片**（同一帖子的不同图片是不同的穿搭，不会被合并）。
+- 同一套穿搭重复收藏只会去重；已进入历史的穿搭再次收藏不会被重新激活。
+- 生命周期：`收藏池`（可用 / 已预留）→ 穿搭图片**成功生成并记录**后 → `历史`。仅生成日程草稿、生图失败或取消指定，都不会消耗它；预留超过 2 天仍未完成会自动释放。
+- 「新日程自动使用收藏」开关开启时，新日程会按季节/活动/主题选一套未使用的收藏作为参考图；没有合适的就回退到原有的实时搜索与已验证缓存。手动指定的穿搭永远优先，历史穿搭不会被任何自动路径选中（含回退与实时搜索）。
+- 「历史」里的穿搭可手动「今天再穿 / 明天再穿」：复用原有手动指定流程，仍留在历史并追加使用记录。
+
+```bash
+# 列表（collection: favorites | history | all）
+curl "http://localhost:18889/api/xiaohongshu/favorites?collection=all"
+
+# 保存一张图片（搜索结果 / 分享链接 / 已导入的参考图三选一）
+curl -X POST http://localhost:18889/api/xiaohongshu/favorites \
+  -H "Content-Type: application/json" \
+  -d '{"feed_id":"<笔记ID>","xsec_token":"<token>","image_url":"<图片地址>","image_index":1,"title":"…","author":"…"}'
+curl -X POST http://localhost:18889/api/xiaohongshu/favorites \
+  -H "Content-Type: application/json" -d '{"note_url":"<分享链接>","image_index":1}'
+
+# 手动穿这套（只支持今天或第二天，收藏和历史都可以）
+curl -X POST http://localhost:18889/api/xiaohongshu/favorites/{id}/wear \
+  -H "Content-Type: application/json" -d '{"schedule_date":"YYYY-MM-DD"}'
+
+# 开关：新日程是否自动使用收藏
+curl -X POST http://localhost:18889/api/xiaohongshu/favorites/settings \
+  -H "Content-Type: application/json" -d '{"auto_schedule":true}'
+
+# 移除（仅未使用且未预留的收藏；历史受保护）
+curl -X DELETE http://localhost:18889/api/xiaohongshu/favorites/{id}
+```
+
+### Qwen-Image-2.1 定时穿搭回退（可选）
+
+GPT Image 仍是主生图引擎。设置 → 图片引擎 → Qwen-Image-2.1 中的「定时穿搭回退」开关（`data/plugin_config.json` 的 `qwen_fallback_enabled`，**产品默认关闭**）开启后，定时穿搭图在 GPT **明确失败**时可改用 WIND ComfyUI 上的 Qwen-Image-2.1 重画。独立的 `/api/hermes/image-to-image` Qwen 编辑接口不受影响。
+
+- **适用范围**：仅定时首图、动态定时照片和定时图重抽；自定义、角色、群像、精确编辑和「现在在干嘛」不会回退。
+- **何时回退**：GPT 返回明确错误（4xx/429/500/503、额度、凭据、无可用渠道、无图片等）才回退。超时、断连、Codex EOF、网关 408/502/504/52x 或未分类异常时，上游可能仍在出图计费且无任务 ID 可查，因此**不回退**，只记录原因；内容安全拦截也不会转给其他模型。
+- **参考图**：只接受 `[穿搭图, 脸部身份参考]` 两张，顺序固定。ComfyUI 以第 1 张的尺寸建画布，所以穿搭图在前（保持其比例、不裁剪，约 1MP，例如 1080×1440 → 864×1184/864×1152，而 GPT 定时尺寸为 1536×2048）；脸部参考作为第 2 张并放大到约 1MP，避免被穿搭模特的脸覆盖。纯文字或只有单张参考的请求不回退。
+- **防重复**：提交前先把 ComfyUI `prompt_id` 写入 `data/qwen_fallback_jobs.json`；同一时段重试会先核对旧任务（复用已保存图片 / 下载已完成结果 / 运行中则不再提交），队列超过上限或剩余时间不足时直接跳过。
+- **元数据**：成功图片记录实际模型、`fallback_from=gptimage`、`fallback_to=qwen`、回退原因与参考图角色；小红书收藏只在图片成功记录后归档一次。
 
 ### Hermes 安全升级 API
 

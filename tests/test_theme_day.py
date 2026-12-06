@@ -27,13 +27,20 @@ class ThemeDayTests(unittest.IsolatedAsyncioTestCase):
                 },
                 tmpdir,
             )
-            scheduler._call_llm = AsyncMock(return_value="星空列车探索日")
+            scheduler._call_llm = AsyncMock(side_effect=[
+                "星空列车探索日",
+                '{"verdict": "distinct", "similar_date": "", "reason": "无近期相似"}',
+            ])
 
             theme = await scheduler.generate_random_theme_day()
 
         self.assertEqual("星空列车探索日", theme)
-        scheduler._call_llm.assert_awaited_once()
-        self.assertIsNone(scheduler._call_llm.await_args.kwargs["models_override"])
+        # one generation call plus one similarity-judge call, both on the configured chain
+        self.assertEqual(2, scheduler._call_llm.await_count)
+        for call in scheduler._call_llm.await_args_list:
+            self.assertIsNone(call.kwargs["models_override"])
+        self.assertFalse(scheduler._call_llm.await_args_list[0].kwargs["json_mode"])
+        self.assertTrue(scheduler._call_llm.await_args_list[1].kwargs["json_mode"])
 
     def test_random_theme_recycles_least_recent_when_long_window_covers_pool(self):
         ordered_recent = list(THEME_DAY_POOL)

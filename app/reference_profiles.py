@@ -336,6 +336,7 @@ def _extract_json_object(text: str) -> dict:
 
 
 async def _post_llm(config: dict, data_dir: str, messages: list[dict], max_tokens: int = 500, temperature: float = 0.2) -> str:
+    from llm_helpers import extract_llm_response_text
     req = llm_request_config(config, data_dir)
     chat_url = req.get("chat_url", "")
     models = req.get("models", [])
@@ -351,6 +352,7 @@ async def _post_llm(config: dict, data_dir: str, messages: list[dict], max_token
             try:
                 payload = {
                     "model": model,
+                    "stream": False,
                     "messages": messages,
                     "max_tokens": max_tokens,
                     "temperature": temperature,
@@ -366,20 +368,21 @@ async def _post_llm(config: dict, data_dir: str, messages: list[dict], max_token
                             async with session.post(chat_url, headers=headers, json=payload) as retry_resp:
                                 if retry_resp.status != 200:
                                     continue
-                                data = await retry_resp.json()
-                                choices = data.get("choices") if isinstance(data, dict) else []
-                                if choices:
-                                    content = llm_choice_text(choices[0])
-                                    if content:
-                                        return content
+                                try:
+                                    data = await retry_resp.json(content_type=None)
+                                except Exception:
+                                    data = await retry_resp.text()
+                                content = extract_llm_response_text(data, llm_choice_text)
+                                if content:
+                                    return content
                             continue
                     if resp.status != 200:
                         continue
-                    data = await resp.json()
-                    choices = data.get("choices") if isinstance(data, dict) else []
-                    if not choices:
-                        continue
-                    content = llm_choice_text(choices[0])
+                    try:
+                        data = await resp.json(content_type=None)
+                    except Exception:
+                        data = await resp.text()
+                    content = extract_llm_response_text(data, llm_choice_text)
                     if content:
                         return content
             except Exception as e:

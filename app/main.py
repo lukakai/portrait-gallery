@@ -7,6 +7,7 @@
 - 定时任务 (APScheduler)
 """
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -65,6 +66,19 @@ from outfit_plan_edit import (
     update_schedule_details_outfit,
 )
 from web_server import GalleryServer
+from outfit_approval_flow import UNATTENDED_GENERATION, OutfitApprovalMixin
+from outfit_approvals import (
+    ACTION_ALLOW as OUTFIT_ACTION_ALLOW,
+    ACTION_CANCEL as OUTFIT_ACTION_CANCEL,
+    ACTION_LABELS as OUTFIT_ACTION_LABELS,
+    MAX_ROUNDS as OUTFIT_MAX_ROUNDS,
+    STATUS_ALLOWED as OUTFIT_STATUS_ALLOWED,
+    STATUS_CANCELLED as OUTFIT_STATUS_CANCELLED,
+    STATUS_REPLACED as OUTFIT_STATUS_REPLACED,
+    STATUS_SUPERSEDED as OUTFIT_STATUS_SUPERSEDED,
+    public_view as outfit_approval_public_view,
+    schedule_fingerprint,
+)
 from store import ImageMetadataStore, ScheduleStore
 from text_repair import repair_mojibake_text
 from zhuzhu.core import build_caption_for_image
@@ -88,6 +102,7 @@ from settings import (
     custom_shot_label,
     custom_shot_prompt,
     image_process_timeout,
+    qwen_fallback_process_extension,
     load_config,
     load_json_file,
     load_runtime_persona,
@@ -291,7 +306,11 @@ def configure_logging() -> str:
     if not has_console and not (stdout_is_log or stderr_is_log):
         console_handler = logging.StreamHandler()
         console_handler.setFormatter(formatter)
-        console_handler.setLevel(logging.INFO)
+        # Under launchd/non-TTY redirection, routine INFO/WARNING logs already go
+        # to the daily-rotated gallery.log; only emit ERROR+ to stderr so
+        # gallery.launchd.err.log does not grow unboundedly.
+        is_tty = bool(getattr(sys.stderr, "isatty", lambda: False)())
+        console_handler.setLevel(logging.INFO if is_tty else logging.ERROR)
         root_logger.addHandler(console_handler)
 
     return log_path
@@ -455,7 +474,13 @@ def save_schedule_entry(data_dir: str, entry: DailyEntry, *, replace_guard=None)
         raise
 
 
-class PortraitGalleryApp:
+# A reference image the schedule model refuses (content policy) is swapped at
+# most this many times per run, and kept out of automatic picks this long.
+PROVIDER_REFUSAL_MAX_SWAPS = 2
+PROVIDER_REFUSAL_COOLDOWN_DAYS = 365
+
+
+class PortraitGalleryApp(OutfitApprovalMixin):
     """主应用"""
 
     def _image_versions_storage_dir(self) -> str:
@@ -500,6 +525,13 @@ class PortraitGalleryApp:
         self.web_server.on_list_photo_jobs = self.list_photo_jobs
         self.web_server.on_refresh_schedule = self.refresh_schedule
         self.web_server.on_theme_day = self.generate_theme_day
+        # Repeated-outfit approval (web dialog, forwarded Telegram callbacks).
+        self.web_server.on_resolve_outfit_approval = self.resolve_outfit_approval
+        self.web_server.on_outfit_approval_store = self._approval_store
+        self.web_server.on_outfit_approval_telegram_update = self.handle_outfit_approval_telegram_update
+        self.web_server.outfit_approval_callback_secret = (
+            lambda: self._approval_settings()["telegram_callback_secret"]
+        )
         self.web_server.on_rebuild_photo_jobs = self.rebuild_photo_jobs
         self.web_server.on_retry_photo_job = self.retry_photo_job
         self.web_server.on_update_photo_plan = self.update_photo_plan
@@ -707,6 +739,201 @@ class PortraitGalleryApp:
         entry.xiaohongshu_reference_selection_source = str(
             reference.get("selection_source") or ""
         ).strip()
+
+    def _gallery_image_recorded(self, filename: str) -> bool:
+        """True once a generated image exists as a gallery entry.
+
+        The image spool registers its entry here immediately, so this also
+        holds while the file is still waiting for the NAS to come back.
+        """
+        filename = os.path.basename(str(filename or ""))
+        if not filename:
+            return False
+        try:
+            data = ScheduleStore(self.data_dir).load()
+        except Exception as exc:
+            logger.warning("读取画廊记录失败，无法确认图片已记录: %s", exc)
+            return False
+        if isinstance(data.get(filename), dict):
+            return True
+        return any(
+            isinstance(value, dict) and value.get("image_filename") == filename
+            for value in data.values()
+        )
+
+    def _record_favorite_outfit_use(
+        self,
+        schedule_date: str,
+        reference: dict,
+        image_filename: str,
+    ) -> None:
+        """Move a favorites-library outfit to History after a recorded image.
+
+        Called only once the outfit image was generated and recorded, so a
+        failed or merely drafted schedule never consumes the outfit.
+        """
+        favorite_id = str((reference or {}).get("favorite_id") or "").strip()
+        library = getattr(getattr(self, "web_server", None), "xiaohongshu_favorites", None)
+        filename = os.path.basename(str(image_filename or ""))
+        if not favorite_id or not filename or library is None:
+            return
+        if not self._gallery_image_recorded(filename):
+            logger.warning(
+                "小红书收藏穿搭暂不归档（图片尚未记录）: favorite=%s image=%s",
+                favorite_id,
+                filename,
+            )
+            return
+        try:
+            item = library.mark_used(
+                favorite_id,
+                schedule_date,
+                filename,
+                reference_filename=str((reference or {}).get("filename") or ""),
+            )
+        except Exception as exc:
+            logger.warning("小红书收藏穿搭归档失败: favorite=%s error=%s", favorite_id, exc)
+            return
+        if item:
+            logger.info(
+                "小红书收藏穿搭已移入历史: favorite=%s date=%s image=%s",
+                favorite_id,
+                schedule_date,
+                filename,
+            )
+
+    @staticmethod
+    def _reference_image_digest(reference: Optional[dict]) -> str:
+        path = str((reference or {}).get("path") or "")
+        try:
+            with open(path, "rb") as handle:
+                return hashlib.sha256(handle.read()).hexdigest()
+        except (OSError, TypeError):
+            return ""
+
+    def _release_refused_reference(self, schedule_date: str, detail: str = "") -> dict:
+        """Release an automatically chosen reference the planner's provider refused.
+
+        A favorite is released and kept out of automatic picks for
+        PROVIDER_REFUSAL_COOLDOWN_DAYS (it stays in Favorites); a live-search
+        pick has its note remembered as rejected for the date.  Manual choices
+        are never touched here.  Generic network/JSON failures never call this.
+        """
+        web_server = getattr(self, "web_server", None)
+        rejected: dict = {}
+        reject = getattr(web_server, "reject_auto_favorite_schedule_reference", None)
+        if callable(reject):
+            try:
+                rejected = reject(schedule_date, detail, cooldown_days=PROVIDER_REFUSAL_COOLDOWN_DAYS) or {}
+            except Exception as exc:
+                logger.warning("释放被拒绝的收藏穿搭失败: date=%s error=%s", schedule_date, exc)
+        if not rejected:
+            record_getter = getattr(web_server, "_xiaohongshu_schedule_reference", None)
+            remember = getattr(web_server, "_remember_xiaohongshu_rejected_feeds", None)
+            try:
+                record = record_getter(schedule_date) if callable(record_getter) else {}
+                feed_id = str((record or {}).get("feed_id") or "")
+                if feed_id and callable(remember) and (record or {}).get("selection_source") != "manual":
+                    remember(schedule_date, {feed_id})
+                    rejected = {"feed_id": feed_id}
+            except Exception as exc:
+                logger.warning("记录被拒绝的小红书参考失败: date=%s error=%s", schedule_date, exc)
+        return rejected
+
+    def _handle_schedule_generation_failure(self, schedule_date: str, entry=None) -> tuple[str, str]:
+        """Explain a failed generate_today() and undo a rejected automatic favorite.
+
+        When the scheduler rejected the automatically chosen outfit reference
+        (recent repeat / disliked match) and that reference came from the
+        favorites library, the favorite is released and cooled down so the
+        next attempt picks a different outfit.  Returns (code, user message)
+        and attaches both to ``entry`` for the async job status.
+        """
+        scheduler = getattr(self, "scheduler_gen", None)
+        getter = getattr(scheduler, "last_generation_failure", None)
+        failure = getter() if callable(getter) else {}
+        code = str((failure or {}).get("code") or "")
+        detail = str((failure or {}).get("detail") or "")
+        rejected = {}
+        manual_reference = str((failure or {}).get("reference_selection_source") or "") == "manual"
+        if code == "reference_rejected_by_provider":
+            rejected = {} if manual_reference else self._release_refused_reference(schedule_date, detail)
+        elif code in {"reference_recent_repeat", "reference_disliked"}:
+            reject = getattr(getattr(self, "web_server", None), "reject_auto_favorite_schedule_reference", None)
+            if callable(reject):
+                try:
+                    if code == "reference_disliked":
+                        try:
+                            sig = inspect.signature(reject)
+                            if "cooldown_days" in sig.parameters:
+                                rejected = reject(schedule_date, detail, cooldown_days=90) or {}
+                            else:
+                                rejected = reject(schedule_date, detail) or {}
+                        except (TypeError, ValueError):
+                            rejected = reject(schedule_date, detail) or {}
+                    else:
+                        rejected = reject(schedule_date, detail) or {}
+                except Exception as exc:
+                    logger.warning("释放被拒绝的收藏穿搭失败: date=%s error=%s", schedule_date, exc)
+        if code == "reference_recent_repeat":
+            message = (
+                f"自动选中的收藏穿搭「{rejected.get('title') or '未命名'}」与近 7 天的穿搭重复，已换下并暂停自动选用；"
+                "日程未保存，再点一次即可换一套穿搭生成。"
+                if rejected
+                else "自动找到的小红书穿搭与近 7 天的穿搭重复，日程未保存；可再试一次或手动指定穿搭。"
+            )
+        elif code == "reference_disliked":
+            message = (
+                f"自动选中的收藏穿搭「{rejected.get('title') or '未命名'}」命中「不喜欢」记录，已换下并暂停自动选用；"
+                "日程未保存，再点一次即可换一套穿搭生成。"
+                if rejected
+                else "自动找到的小红书穿搭命中「不喜欢」记录，日程未保存；可再试一次或手动指定穿搭。"
+            )
+        elif code == "reference_rejected_by_provider":
+            if manual_reference:
+                message = (
+                    "你手动指定的穿搭参考图被日程模型的服务商拒绝处理（服务商返回了内容政策提示），未自动替换；"
+                    "请换一张穿搭参考图，或取消手动指定后重试。日程未保存，原日程保持不变。"
+                )
+            elif rejected.get("title"):
+                message = (
+                    f"日程模型的服务商拒绝处理收藏穿搭「{rejected.get('title') or '未命名'}」的图片"
+                    "（服务商返回了内容政策提示），已换下并暂不自动选用；日程未保存，可再试一次。"
+                )
+            else:
+                message = "日程模型的服务商拒绝处理本次穿搭参考图（服务商返回了内容政策提示），日程未保存；可再试一次。"
+        elif code == "schedule_generation_failed":
+            message = "日程模型的输出多次未通过校验，日程未保存，请稍后重试。"
+        else:
+            message = ""
+        if code:
+            logger.error(
+                "日程生成失败原因: date=%s code=%s favorite=%s detail=%s",
+                schedule_date,
+                code,
+                rejected.get("favorite_id", "-"),
+                detail[:300],
+            )
+        self._last_rejected_favorite_id = str(rejected.get("favorite_id") or "")
+        if entry is not None:
+            try:
+                entry.failure_code = code
+                entry.failure_message = message
+            except Exception:
+                pass
+        return code, message
+
+    def _get_schedule_date_lock(self, schedule_date: str) -> asyncio.Lock:
+        locks = getattr(self, "_schedule_date_locks", None)
+        if locks is None:
+            locks = {}
+            self._schedule_date_locks = locks
+        key = str(schedule_date or "").strip() or "default"
+        lock = locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[key] = lock
+        return lock
 
     async def _prepare_xiaohongshu_schedule_reference(
         self,
@@ -1190,8 +1417,27 @@ class PortraitGalleryApp:
                 "xiaohongshu_search_query": xiaohongshu_search_query,
             }
         entry = await self.scheduler_gen.generate_today(**schedule_kwargs)
+        failure_handled = False
+        if (
+            (not entry or entry.status != "ok" or entry.source == "fallback")
+            and schedule_kwargs.get("outfit_reference_path")
+            and schedule_kwargs.get("outfit_reference_selection_source") != "manual"
+        ):
+            failure_code, _message = self._handle_schedule_generation_failure(schedule_date, entry)
+            failure_handled = True
+            if failure_code == "reference_rejected_by_provider":
+                failure_handled = False  # the text-only attempt below gets its own outcome
+                logger.warning("穿搭参考图被服务商拒绝处理，改用纯文字规划: date=%s", schedule_date)
+                schedule_kwargs = {}
+                prepared_xiaohongshu_reference = {}
+                entry = await self.scheduler_gen.generate_today()
+                if entry and entry.status == "ok" and entry.source != "fallback":
+                    entry.outfit_reference_disabled = True
+                    entry.outfit_reference_disabled_reason = "provider_refused_reference_images"
         if not entry or entry.status != "ok" or entry.source == "fallback":
             logger.error("日程生成失败")
+            if not failure_handled:
+                self._handle_schedule_generation_failure(schedule_date, entry)
             if entry and entry.source != "fallback":
                 save_schedule_entry(self.data_dir, entry)
             return entry
@@ -1274,6 +1520,12 @@ class PortraitGalleryApp:
                     store.update(_update_reference)
                 except Exception as e:
                     logger.error("保存初始生图参考图信息失败: %s", e)
+            if xiaohongshu_refs:
+                self._record_favorite_outfit_use(
+                    entry.date,
+                    selected_reference,
+                    entry.image_filename,
+                )
         return entry
 
     async def generate_theme_day(
@@ -1288,8 +1540,15 @@ class PortraitGalleryApp:
         progress_callback=None,
         persist: bool = True,
         schedule_photos: bool = True,
+        theme_locked: bool = False,
+        origin: str = "theme_day",
+        approval_chain: Optional[dict] = None,
     ) -> Optional[DailyEntry]:
         """Generate a themed schedule for today or tomorrow.
+
+        ``theme_locked`` keeps a given theme even in random mode (used by
+        "choose another outfit", which must not draw a new theme).
+        ``approval_chain`` carries round / rejected outfits across a restart.
 
         Theme-day generation intentionally saves the schedule first and lets the
         existing dynamic photo scheduler handle today's future slots. This keeps
@@ -1316,7 +1575,9 @@ class PortraitGalleryApp:
 
         theme = self.scheduler_gen._normalize_theme_day(theme_day)
         mode = str(mode or "custom").strip().lower()
-        if mode == "random" or not theme:
+        if theme_locked and theme:
+            mode = mode if mode in {"random", "custom"} else "custom"
+        elif mode == "random" or not theme:
             recent_themes = []
             creative_theme_generator = getattr(
                 self.scheduler_gen,
@@ -1325,7 +1586,20 @@ class PortraitGalleryApp:
             )
             if callable(creative_theme_generator):
                 # Keep the local LLM-driven creative theme pipeline when available.
-                theme = await creative_theme_generator()
+                # It compares candidates with the persisted recent history of
+                # the target date (see theme_diversity); only automatic themes
+                # take this path, explicit custom themes are kept as typed.
+                try:
+                    accepts_target_date = "target_date" in inspect.signature(
+                        creative_theme_generator
+                    ).parameters
+                except (TypeError, ValueError):
+                    accepts_target_date = False
+                theme = await (
+                    creative_theme_generator(target_date=schedule_date)
+                    if accepts_target_date
+                    else creative_theme_generator()
+                )
             else:
                 # Upstream fallback: avoid recently used curated themes.
                 recent_theme_loader = getattr(
@@ -1351,67 +1625,318 @@ class PortraitGalleryApp:
                 theme,
                 "、".join(recent_themes) or "-",
             )
-        else:
+        elif not theme_locked:
             mode = "custom"
 
         theme_description = re.sub(r"\s+", " ", str(description or "")).strip()
 
         if not theme_description and mode == "custom":
             theme_description = re.sub(r"\s+", " ", str(theme_day or "")).strip()
-        if mode != "custom":
+        if mode != "custom" and not theme_locked:
             theme_description = ""
 
         schedule_date_text = schedule_date.isoformat()
-        notify("正在检查小红书状态并准备搜索词…")
-        notify("正在搜索匹配的真人穿搭…")
-        prepared_reference, xiaohongshu_search_query = await self._prepare_xiaohongshu_schedule_reference(
-            schedule_date_text,
-            force=True,
-            theme_day=theme,
-            theme_description=theme_description,
-            manual_reference_url=manual_reference_url,
-            # Theme days run as a background job, so give XHS enough time for
-            # search, note details, downloads, and multiple vision batches.
-            selection_timeout_seconds=480,
-        )
-        if manual_reference_url and not prepared_reference.get("path"):
-            notify("手动指定的小红书穿搭读取失败，请重新指定后再生成。")
-            raise ValueError("手动指定的小红书穿搭读取失败，请重新指定后再生成。")
-        if prepared_reference.get("path"):
-            notify("已找到匹配的小红书穿搭，正在据此生成主题日日程…")
-        else:
-            xhs_enabled = getattr(self.web_server, "xiaohongshu_schedule_enabled", None)
-            if callable(xhs_enabled) and xhs_enabled():
-                notify("小红书暂未找到合格穿搭，正在回退 LLM 生成主题日日程…")
-            else:
-                notify("未开启小红书，正在由 LLM 生成主题日日程…")
-        schedule_kwargs = {
-            "target_date": schedule_date,
-            "theme_day": theme,
-            "theme_day_mode": mode,
-            "theme_description": theme_description,
-            "xiaohongshu_search_query": xiaohongshu_search_query,
-        }
-        if prepared_reference.get("path"):
-            schedule_kwargs["outfit_reference_path"] = prepared_reference["path"]
-            schedule_kwargs["outfit_reference_selection_source"] = prepared_reference.get(
-                "selection_source", ""
+        approval_enabled = self._approval_settings()["enabled"]
+        chain = dict(approval_chain or {})
+        round_no = max(1, int(chain.get("round") or 1))
+        chain_id = str(chain.get("chain_id") or "")
+        chain_deadline = str(chain.get("deadline") or "")
+        rejected_references = list(chain.get("rejected") or [])
+        approved_proposal: dict = {}
+        provider_refusal_swaps = 0
+        favorite_rejection_swaps = 0
+        swapped_favorite_ids: set[str] = set()
+        refused_image_digests: set[str] = set()
+        text_only_after_refusals = False
+        xiaohongshu_search_query = ""
+        date_lock = self._get_schedule_date_lock(schedule_date_text)
+        if (
+            approval_enabled
+            and not chain
+            and getattr(self, "data_dir", "")
+            and os.path.isfile(os.path.join(str(self.data_dir), "outfit_repeat_approvals.json"))
+        ):
+            # A decision is already pending for this date: never start a second
+            # chain (e.g. the nightly retry after a restart); the pending draft
+            # is not saved and its outfit is not used until it is decided.
+            open_for_date = [
+                p for p in self._approval_store().list({"pending", "deciding"})
+                if p.get("target_date") == schedule_date_text and not p.get("test")
+            ]
+            if open_for_date:
+                message = (
+                    f"该日期已有待确认的穿搭（{open_for_date[0].get('id')}），"
+                    "请先在网页或 Telegram 中处理；本次未重新生成。"
+                )
+                logger.info("跳过生成：%s 已有待确认穿搭 %s", schedule_date_text, open_for_date[0].get("id"))
+                return self._outfit_approval_stop_entry(
+                    schedule_date_text, theme, mode, theme_description, "outfit_approval_pending", message,
+                )
+        active = getattr(self, "_outfit_approval_active", None)
+        if active is None:
+            active = set()
+            self._outfit_approval_active = active
+        persisted_under_lock = False
+        while True:
+            async with date_lock:
+                prepared_path_existed = False
+                if text_only_after_refusals:
+                    # Every eligible reference image was refused by the planner's
+                    # provider: plan this day without any outfit image.
+                    prepared_reference = {}
+                    notify("穿搭参考图均被服务商拒绝处理，改用纯文字规划日程（不使用参考图）…")
+                else:
+                    notify("正在检查小红书状态并准备搜索词…")
+                    notify("正在搜索匹配的真人穿搭…")
+                    prepared_reference, xiaohongshu_search_query = await self._prepare_xiaohongshu_schedule_reference(
+                        schedule_date_text,
+                        force=True,
+                        theme_day=theme,
+                        theme_description=theme_description,
+                        manual_reference_url=manual_reference_url,
+                        # Theme days run as a background job, so give XHS enough time for
+                        # search, note details, downloads, and multiple vision batches.
+                        selection_timeout_seconds=480,
+                    )
+                    prepared_path_existed = bool(
+                        prepared_reference.get("path")
+                        and os.path.isfile(str(prepared_reference.get("path")))
+                    )
+                    digest = self._reference_image_digest(prepared_reference)
+                    if (
+                        digest
+                        and digest in refused_image_digests
+                        and prepared_reference.get("selection_source") != "manual"
+                    ):
+                        # The very same picture was offered again (e.g. another
+                        # search hit): never re-send a refused image.
+                        logger.warning("同一张已被拒绝的穿搭参考图再次被选中，未发送并换下: date=%s", schedule_date_text)
+                        self._release_refused_reference(schedule_date_text, "same image as an earlier refusal in this run")
+                        provider_refusal_swaps += 1
+                        if provider_refusal_swaps > PROVIDER_REFUSAL_MAX_SWAPS:
+                            text_only_after_refusals = True
+                        continue
+                if manual_reference_url and not prepared_reference.get("path"):
+                    notify("手动指定的小红书穿搭读取失败，请重新指定后再生成。")
+                    raise ValueError("手动指定的小红书穿搭读取失败，请重新指定后再生成。")
+                if prepared_reference.get("path"):
+                    notify("已找到匹配的小红书穿搭，正在据此生成主题日日程…")
+                else:
+                    xhs_enabled = getattr(self.web_server, "xiaohongshu_schedule_enabled", None)
+                    if callable(xhs_enabled) and xhs_enabled():
+                        notify("小红书暂未找到合格穿搭，正在回退 LLM 生成主题日日程…")
+                    else:
+                        notify("未开启小红书，正在由 LLM 生成主题日日程…")
+                schedule_kwargs = {
+                    "target_date": schedule_date,
+                    "theme_day": theme,
+                    "theme_day_mode": mode,
+                    "theme_description": theme_description,
+                    "xiaohongshu_search_query": xiaohongshu_search_query,
+                }
+                if approval_enabled:
+                    # A repeated *reference* outfit becomes a warning on a fully
+                    # validated draft instead of an immediate failure.
+                    schedule_kwargs["outfit_repeat_policy"] = "defer"
+                if prepared_reference.get("path"):
+                    schedule_kwargs["outfit_reference_path"] = prepared_reference["path"]
+                    schedule_kwargs["outfit_reference_selection_source"] = prepared_reference.get(
+                        "selection_source", ""
+                    )
+
+                entry = await self.scheduler_gen.generate_today(**schedule_kwargs)
+                if not entry or entry.status != "ok" or entry.source == "fallback":
+                    logger.error("主题日生成失败: date=%s theme=%s", schedule_date_text, theme)
+                    failure_code, _failure_message = self._handle_schedule_generation_failure(schedule_date_text, entry)
+                    if (
+                        failure_code == "reference_rejected_by_provider"
+                        and not text_only_after_refusals
+                        and not manual_reference_url
+                        and prepared_reference.get("selection_source") != "manual"
+                    ):
+                        # Same theme and date: another outfit, bounded; after that,
+                        # one text-only plan without any reference image.
+                        digest = self._reference_image_digest(prepared_reference)
+                        if digest:
+                            refused_image_digests.add(digest)
+                        provider_refusal_swaps += 1
+                        if provider_refusal_swaps > PROVIDER_REFUSAL_MAX_SWAPS:
+                            text_only_after_refusals = True
+                            logger.warning(
+                                "穿搭参考图连续被服务商拒绝 %s 次，改用纯文字规划: date=%s theme=%s",
+                                provider_refusal_swaps, schedule_date_text, theme,
+                            )
+                        else:
+                            notify("当前穿搭参考图被日程模型的服务商拒绝处理，已换下，正在换一套穿搭重新生成…")
+                        continue
+                    rejected_fav_id = str(getattr(self, "_last_rejected_favorite_id", "") or "")
+                    has_favorite_library = getattr(getattr(self, "web_server", None), "xiaohongshu_favorites", None) is not None
+                    if (
+                        failure_code in {"reference_disliked", "reference_recent_repeat"}
+                        and has_favorite_library
+                        and not manual_reference_url
+                        and prepared_reference.get("selection_source") == "favorite_library"
+                        and rejected_fav_id
+                        and rejected_fav_id not in swapped_favorite_ids
+                        and favorite_rejection_swaps < 4
+                    ):
+                        swapped_favorite_ids.add(rejected_fav_id)
+                        favorite_rejection_swaps += 1
+                        logger.info(
+                            "收藏穿搭命中%s，自动换下一套重试 (%s/4): date=%s rejected=%s",
+                            "不喜欢记录" if failure_code == "reference_disliked" else "近期重复",
+                            favorite_rejection_swaps,
+                            schedule_date_text,
+                            rejected_fav_id,
+                        )
+                        notify("当前收藏穿搭与偏好/近期记录冲突，已自动换下一套穿搭重试…")
+                        continue
+                    return entry
+                if text_only_after_refusals:
+                    entry.outfit_reference_disabled = True
+                    entry.outfit_reference_disabled_reason = "provider_refused_reference_images"
+                    logger.warning(
+                        "已用纯文字规划生成日程（参考图均被服务商拒绝，当日不使用穿搭参考图）: date=%s theme=%s",
+                        schedule_date_text, theme,
+                    )
+                if not getattr(entry, "outfit_repeat_warning", None):
+                    if (
+                        prepared_path_existed
+                        and prepared_reference.get("path")
+                        and not os.path.isfile(str(prepared_reference.get("path")))
+                    ):
+                        existing_selector = getattr(self.web_server, "_xiaohongshu_schedule_reference", None)
+                        refreshed = dict(existing_selector(schedule_date_text) or {}) if callable(existing_selector) else {}
+                        if refreshed.get("path") and os.path.isfile(str(refreshed.get("path"))):
+                            prepared_reference = refreshed
+                        else:
+                            logger.warning(
+                                "日程参考图落盘前已不存在，跳过绑定损坏文件名: date=%s filename=%s",
+                                schedule_date_text,
+                                prepared_reference.get("filename"),
+                            )
+                            prepared_reference = {}
+                    self.scheduler_gen.record_theme_usage(theme, schedule_date)
+                    entry.source = "theme_day"
+                    entry.theme_day = theme
+                    entry.theme_day_mode = mode
+                    entry.theme_description = theme_description
+                    self._bind_xiaohongshu_schedule_reference(entry, prepared_reference)
+                    if persist:
+                        save_schedule_entry(self.data_dir, entry)
+                    persisted_under_lock = True
+                    break
+
+            proposal = self._create_outfit_proposal(
+                entry=entry,
+                schedule_date=schedule_date_text,
+                theme=theme,
+                mode=mode,
+                theme_description=theme_description,
+                origin=origin,
+                prepared_reference=prepared_reference,
+                round_no=round_no,
+                chain_id=chain_id,
+                rejected=rejected_references,
+                chain_deadline=chain_deadline,
             )
+            proposal_id = proposal["id"]
+            chain_id = proposal.get("chain_id") or proposal_id
+            chain_deadline = chain_deadline or proposal.get("expires_at", "")
+            active.add(proposal_id)
+            try:
+                notify({
+                    "type": "approval",
+                    "phase": "穿搭与近期重复，等待你确认…",
+                    "approval": outfit_approval_public_view(proposal),
+                })
+                self._spawn_approval_task(self._notify_outfit_approval_telegram(proposal_id))
+                try:
+                    decided = await self._wait_for_outfit_decision(proposal)
+                finally:
+                    self._approval_waiters().pop(proposal_id, None)
+                action = (decided.get("decision") or {}).get("action")
+                notify(f"已收到选择：{OUTFIT_ACTION_LABELS.get(action, action)}，继续处理…")
+                if action == OUTFIT_ACTION_ALLOW:
+                    valid, message = self.outfit_approval_still_valid(decided)
+                    if not valid:
+                        self._release_proposal_outfit(decided, choose_another=False)
+                        self._finish_outfit_proposal(proposal_id, OUTFIT_STATUS_SUPERSEDED, message)
+                        return self._outfit_approval_stop_entry(
+                            schedule_date_text, theme, mode, theme_description,
+                            "outfit_repeat_superseded", message + "；原日程保持不变。",
+                        )
+                    approved_proposal = decided
+                    entry.outfit_repeat_warning = None
+                    break
+                if action == OUTFIT_ACTION_CANCEL:
+                    self._release_proposal_outfit(decided, choose_another=False)
+                    self._finish_outfit_proposal(proposal_id, OUTFIT_STATUS_CANCELLED, "已取消，保留原日程")
+                    return self._outfit_approval_stop_entry(
+                        schedule_date_text, theme, mode, theme_description,
+                        "outfit_repeat_cancelled", "已取消本次生成，原日程保持不变。",
+                    )
+                # Choose another outfit: same theme and date, bounded rounds.
+                self._release_proposal_outfit(decided, choose_another=True)
+                rejected_references.append(decided.get("reference") or {})
+                manual_reference_url = ""  # never silently re-apply an explicit manual pick
+                if round_no >= OUTFIT_MAX_ROUNDS:
+                    message = f"已连续换了 {OUTFIT_MAX_ROUNDS} 套穿搭仍与近期重复，日程未保存；原日程保持不变。"
+                    self._finish_outfit_proposal(proposal_id, OUTFIT_STATUS_REPLACED, message)
+                    return self._outfit_approval_stop_entry(
+                        schedule_date_text, theme, mode, theme_description,
+                        "outfit_repeat_rounds_exhausted", message,
+                    )
+                self._finish_outfit_proposal(
+                    proposal_id, OUTFIT_STATUS_REPLACED, "已换下这套穿搭，正在用同一主题重新生成"
+                )
+                round_no += 1
+                notify("正在为同一主题换一套穿搭…")
+            finally:
+                active.discard(proposal_id)
 
-        entry = await self.scheduler_gen.generate_today(**schedule_kwargs)
-        if not entry or entry.status != "ok" or entry.source == "fallback":
-            logger.error("主题日生成失败: date=%s theme=%s", schedule_date_text, theme)
-            return entry
-
-        # 只记录真正生成成功的主题，避免失败重试污染短期去重历史。
-        self.scheduler_gen.record_theme_usage(theme, schedule_date)
-        entry.source = "theme_day"
-        entry.theme_day = theme
-        entry.theme_day_mode = mode
-        entry.theme_description = theme_description
-        self._bind_xiaohongshu_schedule_reference(entry, prepared_reference)
-        if persist:
-            save_schedule_entry(self.data_dir, entry)
+        if not persisted_under_lock:
+            # 只记录真正生成成功的主题，避免失败重试污染短期去重历史。
+            async with date_lock:
+                if (
+                    prepared_path_existed
+                    and prepared_reference.get("path")
+                    and not os.path.isfile(str(prepared_reference.get("path")))
+                ):
+                    existing_selector = getattr(self.web_server, "_xiaohongshu_schedule_reference", None)
+                    refreshed = dict(existing_selector(schedule_date_text) or {}) if callable(existing_selector) else {}
+                    if refreshed.get("path") and os.path.isfile(str(refreshed.get("path"))):
+                        prepared_reference = refreshed
+                    else:
+                        prepared_reference = {}
+                self.scheduler_gen.record_theme_usage(theme, schedule_date)
+                entry.source = "theme_day"
+                entry.theme_day = theme
+                entry.theme_day_mode = mode
+                entry.theme_description = theme_description
+                self._bind_xiaohongshu_schedule_reference(entry, prepared_reference)
+                if persist:
+                    if approved_proposal:
+                        base = approved_proposal.get("base_fingerprint")
+                        if not save_schedule_entry(
+                            self.data_dir,
+                            entry,
+                            replace_guard=lambda current: schedule_fingerprint(current) == base,
+                        ):
+                            message = "该日期的日程在确认期间已被更新，未覆盖新日程。"
+                            self._finish_outfit_proposal(approved_proposal["id"], OUTFIT_STATUS_SUPERSEDED, message)
+                            return self._outfit_approval_stop_entry(
+                                schedule_date_text, theme, mode, theme_description,
+                                "outfit_repeat_superseded", message,
+                            )
+                    else:
+                        save_schedule_entry(self.data_dir, entry)
+        if approved_proposal:
+            self._finish_outfit_proposal(
+                approved_proposal["id"],
+                OUTFIT_STATUS_ALLOWED,
+                "已允许并保存日程" if persist else "已允许，日程由本次刷新保存",
+            )
         notify(
             "日程已保存，正在安排当天的生图任务…"
             if persist
@@ -1426,6 +1951,43 @@ class PortraitGalleryApp:
             mode,
             xiaohongshu_search_query,
         )
+        return entry
+
+    def _open_outfit_approval_for(self, schedule_date: str) -> bool:
+        try:
+            data_dir = str(getattr(self, "data_dir", "") or "")
+            if not data_dir or not os.path.isfile(os.path.join(data_dir, "outfit_repeat_approvals.json")):
+                return False
+            return any(p.get("target_date") == schedule_date and not p.get("test")
+                       for p in self._approval_store().list({"pending", "deciding"}))
+        except Exception:
+            return False
+
+    def _approval_save_entry(self, entry: DailyEntry, *, replace_guard=None) -> bool:
+        """Save hook for resumed outfit approvals (module-level save + guard)."""
+        return save_schedule_entry(self.data_dir, entry, replace_guard=replace_guard)
+
+    @staticmethod
+    def _outfit_approval_stop_entry(
+        schedule_date: str,
+        theme: str,
+        mode: str,
+        theme_description: str,
+        code: str,
+        message: str,
+    ) -> DailyEntry:
+        """A non-saving result: every caller treats it as "keep the existing schedule"."""
+        entry = DailyEntry(
+            date=schedule_date,
+            schedule=FAILED_SCHEDULE_TEXT,
+            status="failed",
+            source="fallback",
+            theme_day=theme,
+            theme_day_mode=mode,
+            theme_description=theme_description,
+        )
+        entry.failure_code = code
+        entry.failure_message = message
         return entry
 
     async def generate_custom(
@@ -1798,9 +2360,15 @@ class PortraitGalleryApp:
 
     async def _image_spool_sync_loop(self) -> None:
         loop = asyncio.get_running_loop()
+        first_sweep = True
         while True:
             try:
-                await loop.run_in_executor(None, self.image_spool.recover_orphans)
+                min_age = 0.0 if first_sweep else 300.0
+                first_sweep = False
+                await loop.run_in_executor(
+                    None,
+                    lambda age=min_age: self.image_spool.recover_orphans(min_age_seconds=age),
+                )
                 completed = await loop.run_in_executor(None, self.image_spool.sync_pending)
                 if completed:
                     logger.info("本地暂存已补同步到 NAS: %s 张", len(completed))
@@ -3206,6 +3774,9 @@ class PortraitGalleryApp:
             image_model=raw_model_name if engine == "gptimage" else "",
             precise_edit=is_precision_edit,
             xiaohongshu_outfit_reference=reroll_xiaohongshu_outfit_reference,
+            # Scheduled rerolls may use the optional Qwen fallback; image_gen and
+            # the child still exclude precision edits and non-[outfit, identity] refs.
+            qwen_fallback=bool(is_scheduled_reroll and not is_precision_edit),
         )
         if not filename:
             logger.error("图片重抽失败: %s", image_filename)
@@ -3528,6 +4099,9 @@ class PortraitGalleryApp:
         """每日自动任务 - 生成日程并根据日程时间动态安排生图"""
         logger.info("执行每日日程生成...")
         entry = None
+        # Outfit-repeat approvals raised by this unattended run wait until the
+        # morning cutoff (outfit_approval.unattended_deadline) instead of 60 min.
+        unattended_token = UNATTENDED_GENERATION.set(True)
         try:
             # A user may have deliberately planned tomorrow's theme day. When
             # the clock rolls into that date, keep the explicit plan instead of
@@ -3536,6 +4110,7 @@ class PortraitGalleryApp:
         except Exception as e:
             logger.error("每日日程生成异常: %s", e, exc_info=True)
         finally:
+            UNATTENDED_GENERATION.reset(unattended_token)
             if getattr(self.aps, "running", False):
                 if self._schedule_generation_ready(entry):
                     self._schedule_next_daily_job(force_tomorrow=True)
@@ -4495,8 +5070,18 @@ class PortraitGalleryApp:
             activity[:30],
         )
 
+    def _photo_job_process_timeout(self) -> int:
+        """Child timeout for a dynamic photo job, including the optional Qwen fallback window."""
+        base = image_process_timeout(self.config, with_reference_fallback=True)
+        data_dir = str(getattr(self, "data_dir", "") or "")
+        if not data_dir:
+            return base
+        return base + qwen_fallback_process_extension(self.config, data_dir)
+
     def _photo_job_stale_seconds(self) -> int:
-        return image_process_timeout(self.config, with_reference_fallback=True) + PHOTO_JOB_INFLIGHT_STALE_GRACE_SECONDS
+        # Must cover the full child window (incl. a running Qwen fallback) so task
+        # recovery never treats an in-flight job as stale and starts a duplicate.
+        return self._photo_job_process_timeout() + PHOTO_JOB_INFLIGHT_STALE_GRACE_SECONDS
 
     def _expire_stale_photo_jobs(self):
         if not self._photo_jobs_inflight:
@@ -5924,6 +6509,8 @@ class PortraitGalleryApp:
             if xiaohongshu_refs:
                 cmd.extend(["--ref-images", ",".join(xiaohongshu_refs)])
                 cmd.append("--xiaohongshu-outfit-reference")
+            # Optional GPT -> Qwen fallback; the child enforces eligibility.
+            cmd.append("--qwen-fallback")
             logger.info(
                 "定时生图选择参考图: %s mode=%s refs=%s",
                 selected_reference.get("label") or selected_reference.get("filename"),
@@ -5939,13 +6526,15 @@ class PortraitGalleryApp:
             child_env = self.image_gen.build_env()
             if self._delivery_enabled():
                 child_env["ZHUZHU_DELIVERY_PENDING"] = "1"
+            photo_timeout = self._photo_job_process_timeout()
+            child_env["ZHUZHU_PROCESS_DEADLINE"] = f"{time.time() + max(0, photo_timeout - 20):.0f}"
             result = await loop.run_in_executor(
                 None,
                 lambda: subprocess.run(
                     cmd,
                     capture_output=True,
                     text=True,
-                    timeout=image_process_timeout(self.config, with_reference_fallback=True),
+                    timeout=photo_timeout,
                     cwd=self.image_gen.script_dir,
                     env=child_env,
                 )
@@ -5990,6 +6579,12 @@ class PortraitGalleryApp:
                             store.update(_update_reference)
                         except Exception as e:
                             logger.error("保存定时生图参考图信息失败: %s", e)
+                    if xiaohongshu_refs and filename:
+                        self._record_favorite_outfit_use(
+                            resolved_schedule_date,
+                            selected_reference,
+                            filename,
+                        )
                     caption_text = self._gallery_caption_for_image(image_path, caption_text)
                     if self._delivery_enabled():
                         self._set_gallery_delivery_status(filename, "sending")
@@ -6039,7 +6634,7 @@ class PortraitGalleryApp:
         except PhotoDeliveryError:
             raise
         except subprocess.TimeoutExpired:
-            timeout = image_process_timeout(self.config, with_reference_fallback=True)
+            timeout = self._photo_job_process_timeout()
             logger.error(f"定时生图超时: theme={theme} ({timeout}s)")
             if slot_key:
                 self._failed_photo_jobs[slot_key] = {
@@ -6642,6 +7237,12 @@ class PortraitGalleryApp:
             else:
                 need_generate = False
 
+        if need_generate and self._open_outfit_approval_for(self._today().isoformat()):
+            # An unattended run is waiting for an outfit decision; its persisted
+            # draft resumes through the approval path - do not start a second run.
+            logger.info("今日日程有待确认的穿搭提案，等待确认而不重新生成")
+            self._schedule_next_daily_job(force_tomorrow=True)
+            return
         if need_generate:
             logger.info("今日尚未生成完整日程，启动后台补生成...")
             task = asyncio.create_task(self.daily_job())
@@ -6667,6 +7268,11 @@ class PortraitGalleryApp:
         task = asyncio.create_task(self._image_spool_sync_loop())
         self._track_background_task(task, "image_spool_sync")
         self._image_spool_sync_task = task
+
+        # Applies timeout defaults and resumes repeated-outfit decisions that
+        # have no live waiter (e.g. after a restart) - from persisted state.
+        task = asyncio.create_task(self.run_outfit_approval_sweeper())
+        self._track_background_task(task, "outfit_approval_sweeper")
 
         await self._restore_daily_schedule_state()
 

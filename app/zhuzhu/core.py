@@ -25,6 +25,7 @@ if _APP_DIR not in sys.path:
 
 from store import ImageMetadataStore, LockedJsonDictStore, ScheduleStore
 from image_spool import ImageSpool, atomic_write_bytes
+from llm_helpers import extract_llm_response_text, model_unavailable
 from text_repair import repair_mojibake_text
 from characters import NATURAL_FACE_SHAPE_GUARD, sanitize_daily_image_prompt, sanitize_image_prompt
 from settings import (
@@ -106,20 +107,7 @@ def _llm_response_detail(resp) -> str:
 
 
 def _llm_model_unavailable(detail: str) -> bool:
-    lower = str(detail or "").lower()
-    return any(
-        marker in lower
-        for marker in (
-            "model not found",
-            "model_not_found",
-            "does not exist",
-            "not exist",
-            "no permission",
-            "permission denied",
-            "unauthorized",
-            "forbidden",
-        )
-    )
+    return model_unavailable(detail)
 
 
 def _post_llm_with_retry(label: str, model: str, payload: dict, post_func, attempts: int = 2):
@@ -1480,6 +1468,7 @@ def _translate_outfit(prompt: str, style_name: str) -> str:
         for model in models:
             payload = {
                 "model": model,
+                "stream": False,
                 "messages": [
                     {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": extraction_input[:500]},
@@ -1501,9 +1490,11 @@ def _translate_outfit(prompt: str, style_name: str) -> str:
             if resp is None:
                 continue
             try:
-                data = resp.json()
-                choices = data.get("choices") if isinstance(data, dict) else []
-                content = llm_choice_text(choices[0]) if choices else ""
+                try:
+                    data = resp.json()
+                except Exception:
+                    data = getattr(resp, "text", "")
+                content = extract_llm_response_text(data, llm_choice_text)
                 if content:
                     return content
                 print(f"[translate_outfit] empty response: model={model}", file=sys.stderr)
@@ -1769,6 +1760,7 @@ def enhance_prompt(user_input: str, theme: Optional[str] = None) -> str:
     for model in models:
         payload = {
             "model": model,
+            "stream": False,
             "messages": [
                 {"role": "system", "content": system_msg},
                 {"role": "user", "content": user_msg},
@@ -1791,9 +1783,11 @@ def enhance_prompt(user_input: str, theme: Optional[str] = None) -> str:
             continue
         try:
             if resp.status_code == 200:
-                data = resp.json()
-                choices = data.get("choices") if isinstance(data, dict) else []
-                content = llm_choice_text(choices[0]) if choices else ""
+                try:
+                    data = resp.json()
+                except Exception:
+                    data = getattr(resp, "text", "")
+                content = extract_llm_response_text(data, llm_choice_text)
                 if content:
                     return content.strip()
                 print(f"[enhance] empty response: model={model}", file=sys.stderr)
@@ -1910,6 +1904,7 @@ def build_caption(theme: str, img_b64: Optional[str] = None, img_mime: str = "im
                             {"role": "system", "content": system_msg},
                             {"role": "user", "content": user_content},
                         ],
+                        "stream": False,
                         "max_tokens": caption_max_tokens,
                         "temperature": config_float(_GALLERY_CONFIG, "llm.caption_temperature", 0.9, 0),
                     }
@@ -1938,8 +1933,7 @@ def build_caption(theme: str, img_b64: Optional[str] = None, img_mime: str = "im
                             file=sys.stderr,
                         )
                         continue
-                    choices = data.get("choices") if isinstance(data, dict) else []
-                    caption = repair_mojibake_text(llm_choice_text(choices[0]) if choices else "")
+                    caption = repair_mojibake_text(extract_llm_response_text(data, llm_choice_text))
                     if not caption:
                         print(
                             f"[caption] llm returned empty caption: model={model} mode={mode} attempt={attempt}/{attempts} detail={llm_response_excerpt(data, 180)}",

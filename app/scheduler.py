@@ -4,6 +4,7 @@ import base64
 import json
 import logging
 import mimetypes
+import hashlib
 import os
 import random
 import re
@@ -13,6 +14,11 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from llm_helpers import model_unavailable, ThemeDayTracker, generate_creative_theme
+from theme_diversity import (
+    PROVIDER_REQUEST_TIMEOUT_SECONDS as THEME_PROVIDER_REQUEST_TIMEOUT_SECONDS,
+    build_theme_history,
+    select_diverse_theme,
+)
 from calendar_context import build_day_context
 
 
@@ -235,7 +241,7 @@ OUTFIT_GARMENT_ALIASES = {
     "dress": ("连衣裙", "裙装", "dress", "sundress"),
     "skirt": ("半身裙", "百褶裙", "短裙", "长裙", "skirt"),
     "trousers": (
-        "西装裤", "阔腿裤", "直筒裤", "烟管裤", "喇叭裤", "灯笼裤", "锥形裤",
+        "西装裤", "西裤", "阔腿裤", "直筒裤", "烟管裤", "喇叭裤", "灯笼裤", "锥形裤",
         "工装裤", "九分裤", "长裤", "裤子",
         "trousers", "wide-leg pants", "wide leg pants", "straight-leg pants",
         "straight leg pants", "tailored pants", "palazzo pants", "flared pants",
@@ -717,6 +723,33 @@ SCHEDULE_SOLO_CAMERA_RULES = """【最高优先级·生图镜头原则（交给�
 你可以保留约会/社交气氛（烛光、双人餐桌布置、对面空座、绿道傍晚），但不要把第二个人作为可见主体放进画面。
 背景里若有路人，应虚化且不可识别，不能变成互动对象。
 不要依赖固定禁用词表；用你的理解保证：同一活动既保留故事完整性，又让照片始终是角色单人出镜。"""
+
+
+# --- Recent full-outfit repeat detection -----------------------------------
+# Patterns are bound to the garment they describe (see _garment_descriptors).
+OUTFIT_PATTERN_ALIASES = {
+    "plaid": ("格纹", "格子", "苏格兰格", "plaid", "tartan", "check"),
+    "stripe": ("条纹", "横条", "竖条", "stripe", "striped"),
+    "polka": ("波点", "圆点", "polka"),
+    "floral": ("碎花", "花卉", "印花花", "floral"),
+    "houndstooth": ("千鸟格", "houndstooth"),
+    "argyle": ("菱格", "菱形格", "argyle"),
+    "print": ("印花", "图案印", "print"),
+}
+OUTFIT_PATTERN_LABELS = {
+    "plaid": "格纹", "stripe": "条纹", "polka": "波点", "floral": "碎花",
+    "houndstooth": "千鸟格", "argyle": "菱格", "print": "印花",
+}
+# Fit words almost every outfit has; they only weakly support a match.
+GENERIC_OUTFIT_CUTS = {"long_sleeve", "short_sleeve", "high_waist", "sleeveless"}
+CORE_OUTFIT_GARMENTS = {
+    "shirt": "top", "t_shirt": "top", "knit_top": "top", "cardigan": "top", "camisole": "top",
+    "blazer": "top", "jacket": "top", "coat": "top", "tailored_vest": "top",
+    "skirt": "bottom", "trousers": "bottom", "jeans": "bottom", "shorts": "bottom", "leggings": "bottom",
+    "dress": "dress",
+}
+SAME_GARMENT_MIN_SCORE = 2.5
+SAME_DRESS_MIN_SCORE = 3.5
 
 
 class DailyScheduler:
@@ -1362,17 +1395,12 @@ class DailyScheduler:
             hair_parts.append(str(outfit.get("发型") or ""))
         else:
             outfit_text = str(outfit or "")
-            found_clothing = False
-            for line in re.split(r"[\r\n]+", outfit_text):
-                match = re.match(r"\s*(发型|穿搭)\s*[：:]\s*(.*)", line, re.IGNORECASE)
-                if not match:
-                    continue
-                if match.group(1) == "发型":
-                    hair_parts.append(match.group(2))
-                else:
-                    clothing_parts.append(match.group(2))
-                    found_clothing = True
-            if outfit_text.strip() and not found_clothing:
+            sections = DailyScheduler._outfit_sections(outfit_text)
+            if sections.get("发型"):
+                hair_parts.append(sections["发型"])
+            if sections.get("穿搭"):
+                clothing_parts.append(sections["穿搭"])
+            elif outfit_text.strip():
                 clothing_parts.append(outfit_text)
 
         clothing_parts.append(str(entry.get("outfit_keywords") or ""))
@@ -1395,6 +1423,117 @@ class DailyScheduler:
             "\n".join(part for part in clothing_parts if part.strip()),
             "\n".join(part for part in hair_parts if part.strip()),
         )
+
+    _OUTFIT_SECTION_RE = re.compile(r"(风格|发型|穿搭|动作|场景|配饰)\s*[：:]")
+
+    @classmethod
+    def _outfit_sections(cls, text: str) -> dict[str, str]:
+        """Split "风格：… 发型：… 穿搭：…" whether on separate lines or one line."""
+        text = str(text or "")
+        marks = list(cls._OUTFIT_SECTION_RE.finditer(text))
+        sections: dict[str, str] = {}
+        for index, mark in enumerate(marks):
+            end = marks[index + 1].start() if index + 1 < len(marks) else len(text)
+            sections.setdefault(mark.group(1), text[mark.end():end].strip())
+        return sections
+
+    @classmethod
+    def _garment_descriptors(cls, entry: dict) -> dict[str, set[str]]:
+        """Garment -> attributes stated in the same clause (colour/material/pattern/cut).
+
+        Uses the Chinese 穿搭 description (English details only as a fallback)
+        so hair, shoes-only colours or a translated duplicate cannot leak into
+        a garment.  Garments without any stated attribute map to an empty set.
+        """
+        outfit = entry.get("outfit") if isinstance(entry, dict) else None
+        if isinstance(outfit, dict):
+            text = str(outfit.get("穿搭") or "")
+        else:
+            text = cls._outfit_sections(str(outfit or "")).get("穿搭") or ""
+        english = str(entry.get("outfit_keywords") or "") if isinstance(entry, dict) else ""
+        descriptors = cls._clause_descriptors(text) if text.strip() else {}
+        # Garments the Chinese text does not name (synonym gaps) are filled
+        # from the English keywords; the Chinese stays primary for the rest.
+        for garment, attrs in cls._clause_descriptors(english).items():
+            descriptors.setdefault(garment, attrs)
+        return descriptors
+
+    @classmethod
+    def _clause_descriptors(cls, text: str) -> dict[str, set[str]]:
+        descriptors: dict[str, set[str]] = {}
+        for clause in re.split(r"[；;。\n]|，|,", str(text or "").lower()):
+            clause = clause.strip()
+            if not clause:
+                continue
+            garments = {
+                garment for garment, aliases in OUTFIT_GARMENT_ALIASES.items()
+                if any(cls._text_has_alias(clause, alias) for alias in aliases)
+            }
+            if not garments:
+                continue
+            attrs = (
+                {f"color:{c}" for c, a in OUTFIT_COLOR_ALIASES.items() if any(cls._text_has_alias(clause, x) for x in a)}
+                | {f"material:{m}" for m, a in OUTFIT_MATERIAL_ALIASES.items() if any(cls._text_has_alias(clause, x) for x in a)}
+                | {f"cut:{c}" for c, a in OUTFIT_SILHOUETTE_ALIASES.items() if any(cls._text_has_alias(clause, x) for x in a)}
+                | {f"pattern:{p}" for p, a in OUTFIT_PATTERN_ALIASES.items() if any(cls._text_has_alias(clause, x) for x in a)}
+            )
+            for garment in garments:
+                descriptors.setdefault(garment, set()).update(attrs)
+        return descriptors
+
+    @staticmethod
+    def _garment_attribute_score(shared: set[str]) -> float:
+        colors = sum(1 for item in shared if item.startswith("color:"))
+        score = min(colors, 2) * 1.0
+        for item in shared:
+            kind, _, value = item.partition(":")
+            if kind == "material":
+                score += 1.0
+            elif kind == "pattern":
+                score += 1.5
+            elif kind == "cut":
+                score += 0.5 if value in GENERIC_OUTFIT_CUTS else 1.0
+        return score
+
+    @classmethod
+    def _ensemble_repeat_match(cls, candidate: dict, previous: dict) -> tuple[bool, float, list]:
+        """Same outfit only if the core pieces match with their specific attributes."""
+        left, right = cls._garment_descriptors(candidate), cls._garment_descriptors(previous)
+        matches = []
+        for garment in sorted(set(left) & set(right)):
+            if garment not in CORE_OUTFIT_GARMENTS:
+                continue
+            shared = left[garment] & right[garment]
+            score = cls._garment_attribute_score(shared)
+            if score >= SAME_GARMENT_MIN_SCORE:
+                matches.append((garment, score, shared))
+        roles = {CORE_OUTFIT_GARMENTS[garment] for garment, _, _ in matches}
+        total = sum(score for _, score, _ in matches)
+        if "top" in roles and "bottom" in roles:
+            return True, total, matches
+        dress = [m for m in matches if CORE_OUTFIT_GARMENTS[m[0]] == "dress"]
+        if dress and dress[0][1] >= SAME_DRESS_MIN_SCORE:
+            return True, total, matches
+        return False, total, matches
+
+    @staticmethod
+    def _describe_shared_attributes(shared: set[str]) -> str:
+        order = {"color": 0, "pattern": 1, "material": 2, "cut": 3}
+        labels = {"color": OUTFIT_COLOR_LABELS, "pattern": OUTFIT_PATTERN_LABELS,
+                  "material": OUTFIT_MATERIAL_LABELS, "cut": OUTFIT_SILHOUETTE_LABELS}
+        parts = []
+        for item in sorted(shared, key=lambda value: (order.get(value.split(":")[0], 9), value)):
+            kind, _, value = item.partition(":")
+            parts.append(labels.get(kind, {}).get(value, value))
+        return "、".join(parts)
+
+    @staticmethod
+    def _file_sha256(path: str) -> str:
+        try:
+            with open(path, "rb") as handle:
+                return hashlib.sha256(handle.read()).hexdigest()
+        except (OSError, TypeError):
+            return ""
 
     @staticmethod
     def _text_has_alias(text: str, alias: str) -> bool:
@@ -1617,57 +1756,53 @@ class DailyScheduler:
         today: date,
         *,
         days: int = 7,
+        reference_path: str = "",
     ) -> str:
-        """Hard-block a substantially repeated full outfit from visible history."""
+        """Flag a genuinely repeated outfit from visible history (last ``days`` days).
+
+        Generic overlaps (a shirt and a skirt, black and white, long sleeves)
+        are normal and never enough.  A repeat needs either the same reference
+        image (byte-identical; another image of the same note does not count)
+        or the core top+bottom (or a dress) matching as the *same pieces* with
+        their specific colours, pattern, material and cut.
+        """
+        candidate_sha = self._file_sha256(reference_path) if reference_path else ""
+        reference_dir = os.path.dirname(reference_path) if reference_path else ""
         strongest = None
         seen = set()
         for day in self._recent_visible_history_days(today, days=days):
             date_str = day["date"]
             for source in day["entries"]:
                 entry = source["entry"]
-                fingerprint = re.sub(
-                    r"\s+",
-                    "",
-                    self._entry_outfit_text(entry),
-                ).casefold()
-                dedupe_key = (date_str, fingerprint)
-                if not fingerprint or dedupe_key in seen:
+                fingerprint = re.sub(r"\s+", "", self._entry_outfit_text(entry)).casefold()
+                dedupe_key = (date_str, fingerprint, str(entry.get("xiaohongshu_reference_filename") or ""))
+                if dedupe_key in seen:
                     continue
                 seen.add(dedupe_key)
-                similar, score, shared = self._is_disliked_outfit_similar(
-                    candidate,
-                    entry,
-                )
-                # A single generic category such as "skirt" is not enough to
-                # establish that the full outfit repeats. Sparse extraction can
-                # otherwise inflate containment to 100% and turn a shared white
-                # skirt into a false match between materially different looks.
-                if (
-                    similar
-                    and len(shared["garments"]) >= 2
-                    and (strongest is None or score > strongest[0])
-                ):
-                    strongest = (score, shared, date_str)
+                previous_file = str(entry.get("xiaohongshu_reference_filename") or "").strip()
+                if candidate_sha and previous_file and reference_dir:
+                    previous_sha = self._file_sha256(os.path.join(reference_dir, os.path.basename(previous_file)))
+                    if previous_sha and previous_sha == candidate_sha:
+                        return (
+                            f"与最近 {days} 天已展示的整套穿搭是同一套（{date_str}）："
+                            "用的是同一张小红书穿搭参考图，等于同一套衣服"
+                            "。必须更换核心上装/下装组合，并同步改变主配色或版型"
+                        )
+                if not fingerprint:
+                    continue
+                repeated, score, matches = self._ensemble_repeat_match(candidate, entry)
+                if repeated and (strongest is None or score > strongest[0]):
+                    strongest = (score, matches, date_str)
         if strongest is None:
             return ""
-
-        score, shared, date_str = strongest
-        matched_parts = []
-        if shared["garments"]:
-            matched_parts.append(
-                "单品 " + self._feature_labels(shared["garments"], OUTFIT_GARMENT_LABELS)
-            )
-        if shared["colors"]:
-            matched_parts.append(
-                "配色 " + self._feature_labels(shared["colors"], OUTFIT_COLOR_LABELS)
-            )
-        if shared["silhouettes"]:
-            matched_parts.append(
-                "版型 " + self._feature_labels(shared["silhouettes"], OUTFIT_SILHOUETTE_LABELS)
-            )
+        _score, matches, date_str = strongest
+        parts = [
+            f"{OUTFIT_GARMENT_LABELS.get(garment, garment)}都是{self._describe_shared_attributes(shared)}"
+            for garment, _value, shared in matches
+        ]
         return (
-            f"与最近 {days} 天已展示的整套穿搭高度相似（{date_str}，相似度 {score:.0%}）："
-            + "；".join(matched_parts[:3])
+            f"与最近 {days} 天已展示的整套穿搭几乎相同（{date_str}）："
+            + "；".join(parts[:3])
             + "。必须更换核心上装/下装组合，并同步改变主配色或版型"
         )
 
@@ -2489,11 +2624,15 @@ class DailyScheduler:
         if not keywords:
             return "（无）"
         text = "、".join(keywords)
+        extra_note = ""
+        if "包" in keywords:
+            extra_note = "注意：如无必要也避免使用含“包”的字眼（例如用“吐司/牛角可颂”代替“面包”，用“涵盖/配有”代替“包含”，用“雅间/隔间”代替“包间”），更绝不能出现任何背包、挎包、手提包等箱包配饰。"
         return (
             f"禁止关键词：{text}\n"
             "硬性要求：outfit、schedule、schedule_prompt、schedule_details、prompt、caption、reference_query、"
             "outfit_keywords、scene_keywords 都不能出现这些关键词，也不要安排相关活动、道具、场景或配饰。"
             "如果禁词是中文，也要避开对应英文同义词；例如“包”要同时避开 bag、handbag、purse、tote、package、packing 等相关内容。"
+            + (f"\n{extra_note}" if extra_note else "")
         )
 
     def _schedule_keyword_cloud_prompt_block(
@@ -2552,6 +2691,10 @@ class DailyScheduler:
                 if isinstance(item, dict):
                     fields.extend(str(value or "") for value in item.values())
         text = "\n".join(self._text_field(field) for field in fields).casefold()
+        non_bag_compounds_re = re.compile(
+            r"面包|牛角包|可颂包|菠萝包|餐包|小笼包|生煎包|灌汤包|汤包|豆沙包|奶黄包|叉烧包|肉包|菜包|包子|荷包蛋|"
+            r"包含|包括|包围|包住|包覆|包浆|包罗|包容|包涵|包办|包揽|承包|外包|包厢|包间|包场|表情包|数据包|安装包|语音包"
+        )
         for keyword in keywords:
             for variant in self._schedule_forbidden_variants(keyword):
                 if not variant:
@@ -2561,7 +2704,8 @@ class DailyScheduler:
                     if re.search(pattern, text):
                         return f"输出包含禁词「{keyword}」相关内容: {variant}"
                     continue
-                if variant in text:
+                check_text = non_bag_compounds_re.sub("", text) if variant == "包" else text
+                if variant in check_text:
                     return f"输出包含禁词「{keyword}」相关内容: {variant}"
         return ""
 
@@ -2948,7 +3092,7 @@ class DailyScheduler:
                     )
                     if (
                         resp is not None
-                        and (status in direct_fallback_statuses or _model_unavailable(detail))
+                        and (status in direct_fallback_statuses or model_unavailable(detail))
                     ):
                         break
                     if attempt < per_model_attempts and (resp is None or status in retryable_statuses):
@@ -4177,25 +4321,77 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
         ]
         return random.choice(oldest_candidates or THEME_DAY_POOL)
 
-    async def generate_random_theme_day(self) -> str:
-        """让 LLM 生成全新的创意主题（推荐使用此方法）"""
-        recent = _theme_tracker.get_recent_themes(days=30)
+    async def generate_random_theme_day(self, target_date: Optional[date | str] = None) -> str:
+        """Invent an automatic theme that is not semantically repetitive.
 
-        async def llm_caller(prompt: str, model: Optional[str], temperature: float, max_tokens: int) -> str:
-            """适配器：将 generate_creative_theme 的调用转换为 _call_llm 格式"""
-            resp = await self._call_llm(
-                prompt=prompt,
-                models_override=[model] if model else None,
-                temperature=temperature,
-            )
-            return str(resp or "")
-
-        theme = await generate_creative_theme(
-            llm_caller=llm_caller,
-            recent_themes=recent,
-            fallback_pool=THEME_DAY_POOL,
+        Only used for automatic (random) themes; explicit custom themes never
+        reach this method.  See ``theme_diversity`` for the full workflow:
+        persisted 21-day history with activity summaries (survives restarts)
+        merged with the in-memory tracker, LLM generation, exact-name
+        backstop, a separate LLM similarity verdict, a conservative local
+        rule when the verdict is unknown, and a history-aware pool fallback.
+        """
+        if isinstance(target_date, date):
+            target = target_date
+        else:
+            try:
+                target = date.fromisoformat(str(target_date or "").strip()[:10])
+            except ValueError:
+                target = self._configured_today()
+        try:
+            schedule_data = self._load_schedule_data()
+        except Exception as exc:  # history is best effort; never block the theme
+            logger.warning("读取主题历史失败，仅使用进程内记录: %s", exc)
+            schedule_data = {}
+        history = build_theme_history(
+            schedule_data,
+            target,
+            days=SCHEDULE_THEME_HISTORY_DAYS,
+            memory_themes=_theme_tracker.snapshot(),
         )
-        return theme
+
+        # Candidates from earlier runs for the same date (e.g. the schedule
+        # failed after the theme was chosen) are not proposed again in this
+        # process.  Persisted history covers everything that succeeded.
+        tried_by_date = getattr(self, "_auto_theme_tried_by_date", None)
+        if not isinstance(tried_by_date, dict):
+            tried_by_date = {}
+            self._auto_theme_tried_by_date = tried_by_date
+        date_key = target.isoformat()
+        for stale_key in [key for key in tried_by_date if key < (target - timedelta(days=2)).isoformat()]:
+            tried_by_date.pop(stale_key, None)
+        tried_today = tried_by_date.setdefault(date_key, [])
+
+        async def llm_caller(prompt: str, *, json_mode: bool, temperature: float) -> Optional[str]:
+            return await self._call_llm(
+                prompt=prompt,
+                timeout=THEME_PROVIDER_REQUEST_TIMEOUT_SECONDS,
+                json_mode=json_mode,
+                models_override=None,
+                temperature=temperature,
+                per_model_attempts=1,
+            )
+
+        selection = await select_diverse_theme(
+            llm_caller,
+            history,
+            THEME_DAY_POOL,
+            previously_tried=list(tried_today),
+            target_date=date_key,
+        )
+        for name in [*selection.rejected, selection.theme]:
+            if name and name not in tried_today:
+                tried_today.append(name)
+        del tried_today[:-20]
+        logger.info(
+            "自动主题多样性选择: date=%s theme=%s source=%s history=%s attempts=%s",
+            date_key,
+            selection.theme,
+            selection.source,
+            selection.history_size,
+            selection.log_summary(),
+        )
+        return selection.theme
 
     @classmethod
     def record_theme_usage(cls, theme: str, used_date: Optional[date] = None):
@@ -4459,8 +4655,16 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
         theme_day: str = "",
         theme_day_mode: str = "",
         theme_description: str = "",
+        outfit_repeat_policy: str = "reject",
     ) -> Optional[DailyEntry]:
-        """生成指定日期日程；不传日期时保持原有的今日日程行为。"""
+        """生成指定日期日程；不传日期时保持原有的今日日程行为。
+
+        ``outfit_repeat_policy="defer"`` (used by the interactive theme-day
+        flow) turns a recent-outfit repeat of a *reference* outfit into a
+        warning: the candidate must still pass every other check, and the
+        returned entry carries ``outfit_repeat_warning`` for user approval.
+        The default ``"reject"`` keeps the previous hard-block behaviour.
+        """
         if target_date is None:
             today = self._configured_today()
         elif isinstance(target_date, date):
@@ -4548,6 +4752,9 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
         forbidden_rejection_feedback = False
         generation_attempts = 0
         self._last_llm_model = ""
+        # Why the last generate_today() gave up (empty on success); callers use
+        # it to release a rejected automatic reference and explain the failure.
+        self._last_generation_failure = {}
 
         # Extra loop slots are unlocked only when the semantic reviewer asks
         # for a rewrite, so ordinary provider or validation failures keep their
@@ -4647,6 +4854,17 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
             if not text:
                 logger.warning(f"LLM 返回为空 (attempt {attempt+1})")
                 continue
+            if outfit_reference_path and self._is_input_image_refusal(text):
+                # The provider refuses this *reference image*; re-sending the
+                # same picture with shorter prompts cannot succeed.  Stop and
+                # let the caller release this outfit and pick another one.
+                logger.error("日程模型拒绝处理本次穿搭参考图（内容政策），停止用这张参考图重试")
+                self._last_generation_failure = {
+                    "code": "reference_rejected_by_provider",
+                    "detail": re.sub(r"\s+", " ", str(text))[:300],
+                    "reference_selection_source": str(outfit_reference_selection_source or ""),
+                }
+                break
 
             data = self._parse_llm_response(text)
             if not data:
@@ -4818,13 +5036,26 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
                 logger.warning("主题日场景连续性不合格 (attempt %s): %s", attempt + 1, theme_scene_error)
                 continue
             candidate_outfit["schedule_details"] = schedule_details
+            deferred_outfit_repeat = ""
             recent_outfit_repeat_error = self._recent_outfit_similarity_error(
                 candidate_outfit,
                 today,
                 days=7,
+                reference_path=str(outfit_reference_path or ""),
             )
             if recent_outfit_repeat_error:
-                if (
+                if outfit_repeat_policy == "defer" and outfit_reference_path:
+                    # The outfit is dictated by the reference image, so asking
+                    # the LLM again cannot change it: keep validating the rest
+                    # and let the user decide about the repeat.
+                    deferred_outfit_repeat = str(recent_outfit_repeat_error)
+                    logger.info(
+                        "参考穿搭与近七天重复，等待用户确认 (attempt %s, source=%s): %s",
+                        attempt + 1,
+                        outfit_reference_selection_source or "-",
+                        recent_outfit_repeat_error,
+                    )
+                elif (
                     outfit_reference_path
                     and outfit_reference_selection_source == "manual"
                 ):
@@ -4841,6 +5072,11 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
                     )
                     if outfit_reference_path:
                         logger.warning("自动真人参考图本身命中近期重复，停止使用该参考生成日程")
+                        self._last_generation_failure = {
+                            "code": "reference_recent_repeat",
+                            "detail": str(recent_outfit_repeat_error)[:300],
+                            "reference_selection_source": str(outfit_reference_selection_source or ""),
+                        }
                         break
                     recent_outfit_rejection_feedback = recent_outfit_repeat_error
                     continue
@@ -4858,6 +5094,11 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
                     logger.warning(
                         "穿搭参考图本身命中不喜欢记录，停止使用该参考生成日程"
                     )
+                    self._last_generation_failure = {
+                        "code": "reference_disliked",
+                        "detail": str(disliked_similarity_error)[:300],
+                        "reference_selection_source": str(outfit_reference_selection_source or ""),
+                    }
                     break
                 disliked_rejection_feedback = disliked_similarity_error
                 continue
@@ -5005,6 +5246,13 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
                 theme_day_mode=theme_day_mode,
                 theme_description=theme_description,
             )
+            if deferred_outfit_repeat:
+                # Not persisted by to_dict(); the caller turns it into an
+                # approval proposal and never saves the draft unapproved.
+                entry.outfit_repeat_warning = {
+                    "reason": deferred_outfit_repeat[:600],
+                    "reference_selection_source": str(outfit_reference_selection_source or ""),
+                }
             logger.info(
                 f"日程生成成功: model={schedule_model or '-'} | {entry.outfit_style} | "
                 f"reference_query={entry.reference_query[:60]} "
@@ -5016,12 +5264,35 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
             "日程生成失败: 实际生成尝试 %s 次，均未成功",
             generation_attempts,
         )
+        if not self._last_generation_failure:
+            self._last_generation_failure = {
+                "code": "schedule_generation_failed",
+                "detail": f"{generation_attempts} attempt(s) did not pass validation",
+            }
         return self._build_fallback_entry(
             today,
             theme_day=theme_day,
             theme_day_mode=theme_day_mode,
             theme_description=theme_description,
         )
+
+    _INPUT_IMAGE_REFUSAL_RE = re.compile(
+        r"input image[^{}]{0,80}(violat|prohibit|not allowed|blocked|unsafe)"
+        r"|violates[^{}]{0,60}(prohibited use|usage|content) policy"
+        r"|image[^{}]{0,40}(was |is )?(blocked|rejected)[^{}]{0,40}(policy|safety)"
+        r"|PROHIBITED_CONTENT|IMAGE_SAFETY",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _is_input_image_refusal(cls, text: str) -> bool:
+        """A non-JSON provider refusal of the attached image (not a model error)."""
+        value = str(text or "")
+        return "{" not in value and bool(cls._INPUT_IMAGE_REFUSAL_RE.search(value))
+
+    def last_generation_failure(self) -> dict:
+        """Reason the most recent generate_today() call failed ({} on success)."""
+        return dict(getattr(self, "_last_generation_failure", None) or {})
 
     def _build_fallback_entry(
         self,

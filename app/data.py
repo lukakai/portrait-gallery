@@ -44,6 +44,11 @@ class DailyEntry:
     character_ids: list[str] = field(default_factory=list)  # 合照/群聊关联角色
     character_names: list[str] = field(default_factory=list)
     chat_room_id: str = ""
+    # True when this schedule must not use any outfit reference image (e.g. a
+    # manual outfit edit, or all reference images were refused by the planner's
+    # provider); photo jobs then use the identity/text path only.
+    outfit_reference_disabled: bool = False
+    outfit_reference_disabled_reason: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -96,4 +101,6 @@ class DailyEntry:
             character_ids=data.get("character_ids", []) if isinstance(data.get("character_ids"), list) else [],
             character_names=data.get("character_names", []) if isinstance(data.get("character_names"), list) else [],
             chat_room_id=data.get("chat_room_id", ""),
+            outfit_reference_disabled=data.get("outfit_reference_disabled") is True,
+            outfit_reference_disabled_reason=str(data.get("outfit_reference_disabled_reason") or ""),
         )

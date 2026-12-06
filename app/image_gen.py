@@ -5,12 +5,14 @@ import os
 import re
 import subprocess
 import sys
+import time
 from typing import Optional
 
 from settings import (
     build_child_env,
     configured_python,
     image_process_timeout,
+    qwen_fallback_process_extension,
     resolve_image_dir,
     resolve_image_spool_dir,
 )
@@ -68,6 +70,7 @@ class ImageGenerator:
     def _fallback_transition(stderr: str) -> Optional[tuple[str, str]]:
         text = str(stderr or "")
         markers = (
+            ("GPT Image failed, falling back to Qwen", "gptimage", "qwen"),
             ("GPT Image failed, falling back to Gitee", "gptimage", "gitee"),
             ("Gemini CPA failed, falling back to Gitee", "gemini", "gitee"),
             ("Gitee failed, falling back to GPT Image", "gitee", "gptimage"),
@@ -85,6 +88,7 @@ class ImageGenerator:
             "gptimage": "GPT Image",
             "gitee": "Gitee",
             "gemini": "Gemini",
+            "qwen": "Qwen",
         }.get(str(failed_engine or "").strip().lower(), "生图")
         reasons = []
         if "insufficient_quota" in lower or "额度已用完" in lower:
@@ -140,8 +144,14 @@ class ImageGenerator:
         image_model: str = "",
         precise_edit: bool = False,
         xiaohongshu_outfit_reference: bool = False,
+        qwen_fallback: bool = False,
     ) -> Optional[str]:
-        """生成图片，返回图片文件名（相对路径）（异步，不阻塞事件循环）"""
+        """生成图片，返回图片文件名（相对路径）（异步，不阻塞事件循环）
+
+        ``qwen_fallback`` opts a scheduled outfit request into the optional
+        GPT -> Qwen fallback; the child only uses it after a known GPT failure
+        with the [outfit, identity] pair, and only when enabled in settings.
+        """
         storage_ready, storage_error = self.spool.storage_status()
         if not storage_ready:
             logger.error("已阻止生图：本地图片暂存不可用，未调用上游 API: %s", storage_error)
@@ -153,6 +163,9 @@ class ImageGenerator:
             timeout = max(timeout, int(self.config.get("image_gen", {}).get("qwen_timeout", 900)) + 90)
         if not timeout:
             timeout = image_process_timeout(self.config, with_reference_fallback=bool(style or ref_image or ref_images))
+        qwen_fallback_requested = bool(qwen_fallback and engine == "gptimage" and not precise_edit)
+        if qwen_fallback_requested:
+            timeout += qwen_fallback_process_extension(self.config, self.data_dir)
         model_label = image_model or "-"
         logger.info(
             f"开始生图: theme={theme}, engine={engine}, model={model_label}, "
@@ -194,11 +207,18 @@ class ImageGenerator:
             cmd.append("--precise-edit")
         if xiaohongshu_outfit_reference:
             cmd.append("--xiaohongshu-outfit-reference")
+        if qwen_fallback_requested:
+            cmd.append("--qwen-fallback")
         if prompt:
             cmd.extend(["--prompt", prompt])
 
         try:
-            child_env_extra = {"ZHUZHU_MEDIA_DIR": self.output_dir}
+            child_env_extra = {
+                "ZHUZHU_MEDIA_DIR": self.output_dir,
+                # Absolute deadline: the child only starts a Qwen fallback job
+                # when it can finish before this process is killed.
+                "ZHUZHU_PROCESS_DEADLINE": f"{time.time() + max(0, timeout - 20):.0f}",
+            }
             if image_model and engine == "gptimage":
                 child_env_extra["GPT_IMAGE_MODEL"] = image_model
             # 用 run_in_executor 避免阻塞事件循环
@@ -211,15 +231,23 @@ class ImageGenerator:
                     env=self.build_env(child_env_extra),
                 )
             )
-            # 检查输出路径
+            # 检查输出路径（优先精确读取 SUCCESS:<path>，仅在缺失时回退匹配独立文件路径行）
             output_path = None
-            for line in result.stdout.split("\n"):
-                line = line.strip()
-                if line.startswith("SUCCESS:") or (not line.startswith("ERROR") and ".png" in line.lower()):
-                    output_path = line.replace("SUCCESS:", "").strip()
-                    break
-                if ".png" in line or ".jpg" in line:
-                    output_path = line.strip()
+            lines = [ln.strip() for ln in result.stdout.splitlines() if ln.strip()]
+            for line in lines:
+                if line.startswith("SUCCESS:"):
+                    candidate_out = line[len("SUCCESS:"):].strip()
+                    if candidate_out:
+                        output_path = candidate_out
+                        break
+            if not output_path:
+                for line in reversed(lines):
+                    lower_line = line.lower()
+                    if line.startswith(("ERROR", "[", "{")) or " " in line:
+                        continue
+                    if lower_line.endswith((".png", ".jpg", ".jpeg", ".webp")):
+                        output_path = line
+                        break
 
             fallback_transition = self._fallback_transition(result.stderr)
             filename = os.path.basename(output_path or "")
@@ -279,4 +307,5 @@ class ImageGenerator:
             size=size,
             source="cron",
             xiaohongshu_outfit_reference=xiaohongshu_outfit_reference,
+            qwen_fallback=True,
         )

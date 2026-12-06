@@ -45,8 +45,6 @@ image_gen:
   metadata_size: 1536x2048
   gpt_model: gpt-image-2
   gpt_base_url: ''
-  gitee_model: z-image-turbo
-  gitee_url: ''
   gemini_model: gemini-3.1-flash-image
 character:
   appearance: Xuefeng, a 24-year-old adult woman with a mature feminine figure,

@@ -77,6 +77,12 @@ _IMAGES_API_UNSUPPORTED_BASES: set[str] = set()
 _LAST_TERMINAL_IMAGE_FAILURE = ""
 _LAST_IMAGE_FAILURE_KIND = ""
 _LAST_SUCCESSFUL_IMAGE_ENDPOINT = ""
+# Every failure kind / terminal reason seen during one generate() call, in
+# order.  The "last" values above are overwritten by the face-only retry, but
+# an optional downstream fallback must know whether ANY attempt in the call
+# ended ambiguously (e.g. timed out after the upstream may have rendered).
+_IMAGE_FAILURE_HISTORY: list[str] = []
+_TERMINAL_FAILURE_HISTORY: list[str] = []
 
 _PIPELINE_REFERENCE_BLOCK_START = "\n[GALLERY_PIPELINE_REFERENCE_RULES_V1]"
 _PIPELINE_REFERENCE_BLOCK_END = "\n[/GALLERY_PIPELINE_REFERENCE_RULES_V1]"
@@ -559,6 +565,7 @@ def _set_terminal_image_failure(status_code: int, body: str) -> str:
     reason = _terminal_image_failure_reason(status_code, body)
     if reason:
         _LAST_TERMINAL_IMAGE_FAILURE = reason
+        _TERMINAL_FAILURE_HISTORY.append(reason)
     return reason
 
 
@@ -568,7 +575,18 @@ def _note_image_failure_kind(kind: str) -> str:
     value = str(kind or "").strip()
     if value:
         _LAST_IMAGE_FAILURE_KIND = value
+        _IMAGE_FAILURE_HISTORY.append(value)
     return value
+
+
+def last_failure_report() -> dict:
+    """Failure kinds/terminal reasons recorded by the latest generate() call."""
+    return {
+        "kinds": list(_IMAGE_FAILURE_HISTORY),
+        "terminal_reasons": list(_TERMINAL_FAILURE_HISTORY),
+        "terminal_reason": _LAST_TERMINAL_IMAGE_FAILURE,
+        "last_kind": _LAST_IMAGE_FAILURE_KIND,
+    }
 
 
 def _images_api_failure_kind(
@@ -613,6 +631,14 @@ def _images_api_failure_kind(
     if status_code:
         return f"http_{status_code}"
     return "error"
+
+
+IDENTITY_REFERENCE_TARGET = 1024
+
+
+def _identity_upscale_target(index: int, outfit_identity_mode: bool) -> int:
+    """Upscale target for a reference: only identity images in outfit mode."""
+    return IDENTITY_REFERENCE_TARGET if (outfit_identity_mode and index >= 1) else 0
 
 
 def _face_only_fallback_instruction() -> str:
@@ -689,10 +715,23 @@ def _image_response_bytes(data: dict) -> Optional[bytes]:
     return None
 
 
+def _upscale_identity_image(img, upscale_to: int):
+    """Enlarge a small identity reference (aspect preserved, in memory only)."""
+    from PIL import Image
+
+    target = int(upscale_to or 0)
+    longest = max(img.size) if img.size else 0
+    if target <= 0 or not longest or longest >= target:
+        return img
+    scale = target / float(longest)
+    return img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))), Image.Resampling.LANCZOS)
+
+
 def _compress_image_for_img2img(
     image_path: str,
     max_size: int = IMG2IMG_MAX_SIZE,
     quality: int = IMG2IMG_QUALITY,
+    upscale_to: int = 0,
 ) -> str:
     """Compress image to base64 for img2img."""
     from PIL import Image, ImageOps
@@ -701,7 +740,9 @@ def _compress_image_for_img2img(
     _preflight_reference_image(image_path)
     with Image.open(image_path) as source:
         img = ImageOps.exif_transpose(source)
-    img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+    limit = max(max_size, int(upscale_to or 0))  # identity refs use their own ~1024 target
+    img.thumbnail((limit, limit), Image.Resampling.LANCZOS)
+    img = _upscale_identity_image(img, int(upscale_to or 0))
     if img.mode in ('RGBA', 'P'):
         img = img.convert('RGB')
 
@@ -711,14 +752,21 @@ def _compress_image_for_img2img(
     return f"data:image/jpeg;base64,{b64}"
 
 
-def _image_bytes_for_edit(image_path: str, max_size: int = IMG2IMG_MAX_SIZE) -> bytes:
-    """Resize a reference only when it exceeds the configured identity limit."""
+def _image_bytes_for_edit(image_path: str, max_size: int = IMG2IMG_MAX_SIZE, upscale_to: int = 0) -> bytes:
+    """Resize a reference only when it exceeds the configured identity limit.
+
+    ``upscale_to`` (outfit-reference identity images only) prepares the face
+    reference at that long side - enlarged when smaller, shrunk when larger -
+    independent of the general ``img2img_max_size`` limit used for Image 1.
+    """
     from PIL import Image, ImageOps
 
     _preflight_reference_image(image_path)
     with Image.open(image_path) as source:
         img = ImageOps.exif_transpose(source)
-    img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+    limit = max(max_size, int(upscale_to or 0))
+    img.thumbnail((limit, limit), Image.Resampling.LANCZOS)
+    img = _upscale_identity_image(img, int(upscale_to or 0))
     if img.mode not in ("RGB", "RGBA"):
         img = img.convert("RGBA")
     buffer = io.BytesIO()
@@ -866,8 +914,10 @@ def _multi_reference_edit_instruction(
     if outfit_reference_mode and not precise_edit:
         parts = [
             "[CRITICAL] Xiaohongshu outfit-reference mode with strict ordered roles:",
-            "Image 1 = outfit/look, hairstyle styling, pose, action, props, scene, lighting, camera, framing, and composition source only. Copy the visible garment design and styling accurately.",
+            "Image 1 = a mannequin for the outfit only: garments, garment details, colors, fabric, accessories, pose, action, props, scene, lighting, camera, framing, and composition. Copy the visible garment design accurately.",
+            "The person in Image 1 is NOT the subject: replace her face completely. Never keep Image 1's face shape, eyes, eyebrows, nose, mouth, jaw, hairline, skin texture, or facial expression.",
             "Never copy Image 1 facial identity, physique, body silhouette, height, shoulder width, torso, bust, waist, hips, leg shape, or anatomical proportions.",
+            "Facial identity has priority over Image 1's appearance: when in doubt, follow Image 2's face. A hairstyle or hair accessory described in the text may be used as styling, but it must not change Image 2's face or hairline; facial expression follows the text, never Image 1.",
             "Image 2 is the sole and authoritative facial identity source. Treat every pixel outside its facial region as transparent and nonexistent. Never copy its background, walls, furniture, venue, props, lighting, color palette, perspective, framing, or composition. The target background follows the user's requested scene first, then Image 1 when no scene is requested, and never Image 2.",
             "Preserve Image 2's exact recognizable eyes, eyebrows, nose, lips, face shape, and facial proportions. Never average or blend its face with Image 1. Do not enlarge the eyes, sharpen the chin, beautify the face, or replace it with a generic influencer face. Image 2 and later identity references never supply body, clothing, pose, scene, or camera treatment.",
             f"{face_shape_guard}The target physique and body proportions must follow the Gallery configured body profile in the main prompt only; never infer them from any reference image.".strip(),
@@ -958,6 +1008,7 @@ def _generate_via_images_api(
     images_base = _normalize_gpt_images_base_url(raw_base_url)
     engine_label = _image_engine_label()
     if not images_base:
+        _note_image_failure_kind("not_configured")
         print("ERROR: image_gen.gpt_base_url is required", file=sys.stderr)
         return None
 
@@ -976,6 +1027,9 @@ def _generate_via_images_api(
         attempt_limit = 1
     start = time.time()
 
+    # Xiaohongshu outfit + identity requests: identity refs (index >= 1) are
+    # prepared at ~1024 px so a small face crop is not dwarfed by Image 1.
+    outfit_identity_mode = multi_ref and not precise_edit and XIAOHONGSHU_OUTFIT_REFERENCE_MARKER in prompt
     edit_prompt = prompt
     if refs:
         edit_prompt += _pipeline_reference_block(
@@ -993,7 +1047,10 @@ def _generate_via_images_api(
                     "prompt": edit_prompt,
                     "n": 1,
                     "extra_body": {
-                        "image": [_compress_image_for_img2img(path) for path in refs],
+                        "image": [
+                            _compress_image_for_img2img(path, upscale_to=_identity_upscale_target(index, outfit_identity_mode))
+                            for index, path in enumerate(refs)
+                        ],
                         "response_format": "url",
                     },
                 }
@@ -1018,7 +1075,9 @@ def _generate_via_images_api(
                 # OpenAI-compatible multi-image edits: image[] fields in order.
                 files = []
                 for index, path in enumerate(refs):
-                    image_bytes = _image_bytes_for_edit(path)
+                    image_bytes = _image_bytes_for_edit(
+                        path, upscale_to=_identity_upscale_target(index, outfit_identity_mode)
+                    )
                     files.append(
                         (
                             "image[]" if len(refs) > 1 else "image",
@@ -1121,6 +1180,7 @@ def _generate_via_images_api(
                 return None
             img_data = _image_response_bytes(payload_json)
             if not img_data:
+                _note_image_failure_kind("no_image")
                 print(
                     f"{engine_label} Images API: no image in response [{endpoint_label}] "
                     f"refs={len(refs)} (attempt {attempt + 1}/{attempt_limit}): {resp.text[:240]}",
@@ -1170,6 +1230,7 @@ def _generate_via_chat_gpt(
 
     base_url = _normalize_gpt_chat_url(raw_base_url) if raw_base_url else _get_gpt_base_url()
     if not base_url:
+        _note_image_failure_kind("not_configured")
         print("ERROR: image_gen.gpt_base_url is required", file=sys.stderr)
         return None
 
@@ -1189,11 +1250,16 @@ def _generate_via_chat_gpt(
                 outfit_reference_mode=XIAOHONGSHU_OUTFIT_REFERENCE_MARKER in prompt,
             )
             content = []
-            for path in refs:
+            chat_outfit_identity_mode = (
+                len(refs) > 1 and not precise_edit and XIAOHONGSHU_OUTFIT_REFERENCE_MARKER in prompt
+            )
+            for index, path in enumerate(refs):
                 content.append(
                     {
                         "type": "image_url",
-                        "image_url": {"url": _compress_image_for_img2img(path)},
+                        "image_url": {"url": _compress_image_for_img2img(
+                            path, upscale_to=_identity_upscale_target(index, chat_outfit_identity_mode)
+                        )},
                     }
                 )
             content.append({"type": "text", "text": prompt + face_instruction})
@@ -1328,6 +1394,7 @@ def _generate_via_direct_gpt(
 
     endpoints = _direct_gpt_image_endpoints()
     if not endpoints:
+        _note_image_failure_kind("not_configured")
         print("ERROR: image_gen.gpt_base_url is required", file=sys.stderr)
         return None
     if not GPTIMAGE_DIRECT_MODEL:
@@ -1518,6 +1585,8 @@ def generate(theme: str, send: bool = False, caption: bool = False,
     global _LAST_TERMINAL_IMAGE_FAILURE, _LAST_IMAGE_FAILURE_KIND
     _LAST_TERMINAL_IMAGE_FAILURE = ""
     _LAST_IMAGE_FAILURE_KIND = ""
+    _IMAGE_FAILURE_HISTORY.clear()
+    _TERMINAL_FAILURE_HISTORY.clear()
     print(f"🎨 {engine_label} via {endpoint_label} ({requested_mode})...", file=sys.stderr)
     if len(refs) > 1:
         print(

@@ -17,6 +17,13 @@ def model_unavailable(detail: str) -> bool:
         for marker in (
             "model not found",
             "model_not_found",
+            "entity was not found",
+            "requested entity was not found",
+            '"status": "not_found"',
+            '"status":"not_found"',
+            "unknown model",
+            "unsupported model",
+            "invalid model",
             "does not exist",
             "not exist",
             "no permission",
@@ -25,6 +32,71 @@ def model_unavailable(detail: str) -> bool:
             "forbidden",
         )
     )
+
+
+def extract_llm_response_text(raw_data, choice_extractor=None) -> str:
+    """从标准 JSON 或强制 SSE 流式响应中提取助手文本内容。"""
+    if isinstance(raw_data, dict):
+        choices = raw_data.get("choices")
+        if isinstance(choices, list) and choices:
+            if callable(choice_extractor):
+                return str(choice_extractor(choices[0]) or "")
+            msg = choices[0].get("message") if isinstance(choices[0], dict) else None
+            if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                return msg["content"]
+        return ""
+
+    text = str(raw_data or "").strip()
+    if not text:
+        return ""
+
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return extract_llm_response_text(parsed, choice_extractor)
+        except Exception:
+            pass
+
+    if "data:" not in text:
+        return ""
+
+    parts: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload_text = line[5:].strip()
+        if not payload_text or payload_text == "[DONE]":
+            continue
+        try:
+            chunk = json.loads(payload_text)
+        except Exception:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        choices = chunk.get("choices")
+        if not isinstance(choices, list) or not choices:
+            continue
+        first = choices[0]
+        if not isinstance(first, dict):
+            continue
+        delta = first.get("delta")
+        if isinstance(delta, dict):
+            piece = delta.get("content")
+            if isinstance(piece, str) and piece:
+                parts.append(piece)
+                continue
+            if isinstance(piece, list):
+                for item in piece:
+                    if isinstance(item, dict) and isinstance(item.get("text"), str):
+                        parts.append(item["text"])
+                continue
+        if callable(choice_extractor):
+            extracted = str(choice_extractor(first) or "")
+            if extracted:
+                parts.append(extracted)
+    return "".join(parts)
 
 
 class ThemeDayTracker:
@@ -56,6 +128,10 @@ class ThemeDayTracker:
         last_used = self._recent_themes[normalized]
         check = check_date or date.today()
         return (check - last_used).days >= self.window_days
+
+    def snapshot(self) -> dict[str, date]:
+        """Copy of the process-local theme -> last-used-date map (read only)."""
+        return dict(self._recent_themes)
 
     def get_recent_themes(self, days: int = 30) -> list[str]:
         """获取最近 N 天使用过的主题列表（用于生成提示时排除）"""
@@ -122,7 +198,7 @@ async def generate_creative_theme(
     prompt = f"""你是一个创意策划师，请随机生成一个适合成年女性体验的「主题日」名称。
 
 要求：
-1. 主题应该是具体的、有画面感的体验场景（如"民国旗袍茶馆日"、"法式香颂音乐沙龙日"）
+1. 主题应该是具体的、有画面感的体验场景（如"海岸皮划艇探索日"、"现代美术馆策展日"）
 2. 避免抽象概念（不要"学习日"、"放松日"这种）
 3. 可以是历史时期、文化场景、职业体验、探险主题、艺术风格等
 4. 适合拍摄真实感照片，不要过于幻想或危险的主题
@@ -131,11 +207,11 @@ async def generate_creative_theme(
 直接输出主题名称，10字以内，格式如"XX主题日"或"XX体验日"。
 
 示例输出：
-- 维多利亚下午茶体验日
-- 赛博朋克都市探索日
-- 文艺复兴画廊日
-- 和风茶道体验日
-- 爵士时代夜店日
+- 山间溪谷徒步日
+- 陶艺拉坯工坊日
+- 天文台观星体验日
+- 城市建筑漫游日
+- 高山小火车旅行日
 
 现在请生成一个全新的主题："""
 
