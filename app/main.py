@@ -7269,6 +7269,10 @@ class PortraitGalleryApp(OutfitApprovalMixin):
         self._track_background_task(task, "image_spool_sync")
         self._image_spool_sync_task = task
 
+        # 启动后异步预热画廊列表与 NAS 目录缓存，避免重启后首次打开网页卡在“加载中”等待上千张图逐个 stat
+        warm_task = asyncio.create_task(asyncio.to_thread(self.web_server._load_all_entries))
+        self._track_background_task(warm_task, "gallery_cache_prewarm")
+
         # Applies timeout defaults and resumes repeated-outfit decisions that
         # have no live waiter (e.g. after a restart) - from persisted state.
         task = asyncio.create_task(self.run_outfit_approval_sweeper())

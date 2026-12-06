@@ -7200,7 +7200,19 @@ class GalleryServer:
         return "、".join(keywords[:5])
 
     def _load_image_metadata(self) -> dict:
-        return ImageMetadataStore(self.data_dir).load()
+        metadata_path = os.path.join(self.data_dir, "image_metadata.json")
+        try:
+            st = os.stat(metadata_path)
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        cache = getattr(self, "_image_metadata_mem_cache", None)
+        if sig is not None and isinstance(cache, dict) and cache.get("sig") == sig:
+            return cache["data"]
+        data = ImageMetadataStore(self.data_dir).load()
+        if sig is not None:
+            self._image_metadata_mem_cache = {"sig": sig, "data": data}
+        return data
 
     def _save_image_metadata(self, metadata: dict):
         """Replace metadata atomically for compatibility with maintenance callers."""
@@ -18946,14 +18958,28 @@ JSON 格式：
                 signature.append((path, 0, 0, 0))
         signature_value = tuple(signature)
 
-        # 如果签名未变，直接返回缓存
+        # 如果签名未变，直接返回缓存（同时缓存已聚合 Qwen 编辑历史的视图，避免每次请求重读 17MB 元数据和访问 NAS）
         if self._gallery_entries_cache.get("signature") == signature_value:
-            cached_entries = self._gallery_entries_cache.get("entries")
+            cache_key = "grouped_entries" if group_edits else "entries"
+            cached_entries = self._gallery_entries_cache.get(cache_key)
             if cached_entries is not None:
                 logger.debug("Gallery entries cache hit (signature match)")
-                cached = list(cached_entries)
-                metadata = self._load_image_metadata()
-                return group_qwen_edits(cached, metadata, self.image_dir) if group_edits else cached
+                return list(cached_entries)
+
+        # 冷启动批量预热目录文件名缓存（macOS smbfs 下 scandir.is_file 会退化为逐文件 stat 耗时近 1 分钟，用 listdir 仅需单次目录读取）
+        exists_cache = getattr(self, "_gallery_exists_cache", None)
+        if not exists_cache and "_image_exists" not in self.__dict__:
+            warmed = {}
+            now_mono = time.monotonic()
+            for search_dir in self._image_search_dirs():
+                try:
+                    for name in os.listdir(search_dir):
+                        if not name.startswith(".") and name.lower().endswith(REFERENCE_IMAGE_EXTENSIONS):
+                            warmed[name] = now_mono
+                except OSError:
+                    continue
+            if warmed:
+                self._gallery_exists_cache = warmed
 
         # 签名变化，重新加载
         logger.debug("Gallery entries cache miss, reloading from disk")
@@ -19000,12 +19026,14 @@ JSON 格式：
                 entry = self._metadata_gallery_entry(img_file, meta)
                 result.append(self._normalize_entry_display(entry, metadata))
 
-            # 更新缓存（缓存原始条目；按调用需要再组织 Qwen 编辑历史）。
+            # 更新缓存（同时缓存原始条目与 Qwen 编辑聚合结果，命中时零磁盘/零 NAS 开销）。
+            grouped_result = group_qwen_edits(result, metadata, self.image_dir)
             self._gallery_entries_cache = {
                 "signature": signature_value,
                 "entries": list(result),
+                "grouped_entries": list(grouped_result),
             }
-            return group_qwen_edits(result, metadata, self.image_dir) if group_edits else result
+            return list(grouped_result) if group_edits else result
 
         except Exception as e:
             logger.error(f"Load entries error: {e}")
