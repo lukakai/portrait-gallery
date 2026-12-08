@@ -3875,8 +3875,8 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
         text = " ".join(str(detail.get(field, "")) for field in ("activity_en", "action_en", "scene_en", "props_en", "lighting_en")).lower()
         if not text:
             return ""
-        if 6 <= hour < 19:
-            conflict_terms = (
+        if 6 <= hour < 17:
+            strict_night_terms = (
                 " at night",
                 "nighttime",
                 "night life",
@@ -3884,13 +3884,16 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
                 " in the evening",
                 "during the evening",
                 "after dark",
-                " at dusk",
-                " at sunset",
                 "neon-lit",
                 "neon light",
                 "street lamp",
                 "streetlight",
             )
+            dusk_terms = (
+                " at dusk",
+                " at sunset",
+            )
+            conflict_terms = strict_night_terms if hour == 16 else (*strict_night_terms, *dusk_terms)
             for term in conflict_terms:
                 if term in text:
                     return f"{time_text} 是白天时段，但明细包含 {term.strip()}"
@@ -4759,6 +4762,7 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
         # Extra loop slots are unlocked only when the semantic reviewer asks
         # for a rewrite, so ordinary provider or validation failures keep their
         # existing retry budget while repeated rewrites remain strictly bounded.
+        last_llm_timed_out = False
         for attempt in range(
             attempt_count
             + max_food_revisions
@@ -4767,7 +4771,17 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
         ):
             if attempt >= attempt_count + food_revision_count + similarity_revision_count:
                 break
-            current_prompt = prompt_sequence[min(attempt, len(prompt_sequence) - 1)]
+            # Only drop down to emergency_prompt (minified schema-less prompt) when
+            # the previous LLM request actually returned empty / timed out; for normal
+            # validation or semantic-diversity rewrites, keep compact_prompt's explicit
+            # JSON schema so reasoning models don't stall for 180s.
+            if attempt == 0:
+                seq_idx = 0
+            elif last_llm_timed_out and len(prompt_sequence) >= 3:
+                seq_idx = 2
+            else:
+                seq_idx = 1
+            current_prompt = prompt_sequence[min(seq_idx, len(prompt_sequence) - 1)]
             if disliked_rejection_feedback:
                 current_prompt += (
                     "\n\n【上一候选已被系统拒绝】\n"
@@ -4852,8 +4866,10 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
                 **image_kwargs,
             )
             if not text:
+                last_llm_timed_out = True
                 logger.warning(f"LLM 返回为空 (attempt {attempt+1})")
                 continue
+            last_llm_timed_out = False
             if outfit_reference_path and self._is_input_image_refusal(text):
                 # The provider refuses this *reference image*; re-sending the
                 # same picture with shorter prompts cannot succeed.  Stop and
@@ -4877,18 +4893,6 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
                 )
                 if not data:
                     continue
-
-                data = self._parse_llm_response(text)
-                if not data:
-                    logger.warning(f"解析失败 (attempt {attempt+1})，尝试 JSON 修复")
-                    data = await self._repair_schedule_json(
-                        current_prompt,
-                        text,
-                        attempt + 1,
-                        image_path=outfit_reference_path,
-                    )
-                    if not data:
-                        continue
 
             # 提取关键词（LLM 输出优先，fallback 从 prompt 提取）
             outfit_kw = self._text_field(data.get("outfit_keywords", ""))
