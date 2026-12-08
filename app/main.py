@@ -1319,7 +1319,12 @@ class PortraitGalleryApp(OutfitApprovalMixin):
                 target_date = today + timedelta(days=1)
                 low_minute = start_minute
 
-        selected_minute = random.randint(low_minute, end_minute - 1)
+        # 预留至少 45 分钟尾部重试余量（例如 03:00-06:00 窗口内首次抽取控制在 03:00-05:15），
+        # 避免抽到 05:45+ 后单次超时即跨过 06:00 截止线。
+        upper_minute = end_minute - 1
+        if end_minute - low_minute > 45:
+            upper_minute = max(low_minute, end_minute - 45)
+        selected_minute = random.randint(low_minute, upper_minute)
         return datetime.combine(target_date, dt_time(selected_minute // 60, selected_minute % 60))
 
     def _schedule_next_daily_job(self, *, force_tomorrow: bool = False) -> datetime:
@@ -1339,6 +1344,17 @@ class PortraitGalleryApp(OutfitApprovalMixin):
         logger.info("下次日程生成已设置: %s", run_at.strftime("%Y-%m-%d %H:%M"))
         return run_at
 
+    def _has_usable_today_schedule_for_retry(self, date_text: str) -> bool:
+        try:
+            if self._open_outfit_approval_for(date_text):
+                return True
+            existing = self._today_schedule_entry(date_text)
+            if not existing:
+                return False
+            return self._is_usable_schedule_entry(existing)
+        except Exception:
+            return False
+
     def _next_schedule_retry_time(self) -> Optional[datetime]:
         mode, start_minute, end_minute = self._schedule_time_config()
         if mode != "window":
@@ -1352,6 +1368,9 @@ class PortraitGalleryApp(OutfitApprovalMixin):
             retry_minute = start_minute
         elif current_minute < end_minute:
             retry_minute = min(end_minute - 1, current_minute + retry_delay_minutes)
+        elif current_minute < 22 * 60 and not self._has_usable_today_schedule_for_retry(now.date().isoformat()):
+            # 跨过 06:00 常规窗口后若当天依然没有任何可用日程，不直接放弃整天，每 20 分钟补试一次直至 22:00。
+            retry_minute = min(22 * 60 - 1, current_minute + 20)
         else:
             return None
 
@@ -1375,9 +1394,13 @@ class PortraitGalleryApp(OutfitApprovalMixin):
                 coalesce=True,
                 max_instances=1,
             )
-            logger.warning("日程生成失败，将在窗口内重试: %s", retry_at.strftime("%Y-%m-%d %H:%M"))
+            _, _, end_minute = self._schedule_time_config()
+            if retry_at.hour * 60 + retry_at.minute >= end_minute:
+                logger.warning("日程生成失败，已过常规窗口但今日仍无可用日程，将在 %s 补试", retry_at.strftime("%Y-%m-%d %H:%M"))
+            else:
+                logger.warning("日程生成失败，将在窗口内重试: %s", retry_at.strftime("%Y-%m-%d %H:%M"))
             return retry_at
-        logger.warning("日程生成失败，当前已不在 03:00-06:00 重试窗口，改为等待下一天窗口")
+        logger.warning("日程生成失败，当前已不在重试时段（或今日已有日程），改为等待下一天窗口")
         return self._schedule_next_daily_job(force_tomorrow=True)
 
     def _schedule_generation_ready(self, entry: Optional[DailyEntry]) -> bool:
@@ -2358,6 +2381,51 @@ class PortraitGalleryApp(OutfitApprovalMixin):
             await asyncio.gather(task, return_exceptions=True)
         self._image_spool_sync_task = None
 
+    def _try_remount_nas_if_offline(self) -> bool:
+        """Attempt non-intrusive macOS SMB remount when required NAS volume drops mid-run."""
+        if sys.platform != "darwin":
+            return False
+        from settings import image_storage_status
+
+        gallery_dir = getattr(getattr(self, "image_spool", None), "gallery_dir", "")
+        ready, _error = image_storage_status(getattr(self, "config", {}) or {}, gallery_dir)
+        if ready:
+            return True
+        nas_url = str(os.environ.get("GALLERY_NAS_URL") or "").strip()
+        if not nas_url.startswith("smb://"):
+            return False
+        now_mono = time.monotonic()
+        last_try = float(getattr(self, "_last_nas_remount_at", 0.0) or 0.0)
+        if last_try and (now_mono - last_try) < 180.0:
+            return False
+        self._last_nas_remount_at = now_mono
+        try:
+            res = subprocess.run(
+                ["/usr/bin/osascript", "-e", "on run argv\nmount volume (item 1 of argv)\nend run", nas_url],
+                check=False,
+                timeout=20,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if res.returncode != 0:
+                subprocess.run(
+                    ["/usr/bin/open", "-g", nas_url],
+                    check=False,
+                    timeout=10,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        except Exception as exc:
+            logger.warning("触发 NAS 自动重挂失败: %s", exc)
+            return False
+        for _ in range(15):
+            time.sleep(1)
+            ready_now, _ = image_storage_status(getattr(self, "config", {}) or {}, gallery_dir)
+            if ready_now:
+                logger.info("检测到 NAS 挂载离线，已在后台自动重挂恢复: %s", gallery_dir)
+                return True
+        return False
+
     async def _image_spool_sync_loop(self) -> None:
         loop = asyncio.get_running_loop()
         first_sweep = True
@@ -2365,6 +2433,7 @@ class PortraitGalleryApp(OutfitApprovalMixin):
             try:
                 min_age = 0.0 if first_sweep else 300.0
                 first_sweep = False
+                await loop.run_in_executor(None, self._try_remount_nas_if_offline)
                 await loop.run_in_executor(
                     None,
                     lambda age=min_age: self.image_spool.recover_orphans(min_age_seconds=age),
