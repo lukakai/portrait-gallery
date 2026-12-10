@@ -3846,7 +3846,7 @@ class PortraitGalleryApp(OutfitApprovalMixin):
             theme=reroll_theme,
             schedule_time=schedule_time if is_scheduled_reroll else "",
             caption=reroll_caption,
-            image_model=raw_model_name if engine == "gptimage" else "",
+            image_model=raw_model_name if (engine == "gptimage" and self._engine_from_model_name(raw_model_name) == "gptimage") else "",
             precise_edit=is_precision_edit,
             xiaohongshu_outfit_reference=reroll_xiaohongshu_outfit_reference,
             # Scheduled rerolls may use the optional Qwen fallback; image_gen and
