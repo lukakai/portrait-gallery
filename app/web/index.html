@@ -8111,6 +8111,39 @@ textarea:focus-visible,
   #groupChatSection .gcx-right { display: none; }
 }
 
+/* ===== Version Side-by-Side & Split-Slider Compare Overlay ===== */
+.vc-overlay{position:fixed;inset:0;z-index:10050;background:rgba(10,12,18,0.92);backdrop-filter:blur(12px);display:none;flex-direction:column;color:#f5f6fa;}
+.vc-overlay.open{display:flex;}
+.vc-header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 18px;border-bottom:1px solid rgba(255,255,255,0.12);flex-wrap:wrap;}
+.vc-title{font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px;}
+.vc-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+.vc-pill{padding:5px 12px;border-radius:999px;border:1px solid rgba(255,255,255,0.2);background:rgba(255,255,255,0.08);color:#f5f6fa;font-size:12px;cursor:pointer;transition:all .15s;}
+.vc-pill.active{background:#f59e0b;border-color:#f59e0b;color:#111;font-weight:600;}
+.vc-select{padding:5px 10px;border-radius:999px;border:1px solid rgba(255,255,255,0.22);background:rgba(255,255,255,0.1);color:#f5f6fa;font-size:12px;max-width:220px;}
+.vc-close{width:32px;height:32px;border-radius:50%;border:1px solid rgba(255,255,255,0.22);background:rgba(255,255,255,0.08);color:#fff;font-size:16px;cursor:pointer;}
+.vc-body{flex:1;min-height:0;overflow:auto;padding:14px 18px;display:flex;align-items:center;justify-content:center;}
+.vc-side-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;width:100%;max-width:1320px;height:100%;align-items:stretch;}
+@media (max-width:760px){.vc-side-grid{grid-template-columns:1fr;height:auto;}}
+.vc-card{display:flex;flex-direction:column;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.12);border-radius:14px;overflow:hidden;min-height:0;}
+.vc-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;background:rgba(0,0,0,0.28);font-size:13px;}
+.vc-badge{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;}
+.vc-badge.left{background:rgba(245,158,11,0.22);color:#fbbf24;}
+.vc-badge.right{background:rgba(99,102,241,0.25);color:#a5b4fc;}
+.vc-card-img-wrap{flex:1;min-height:240px;display:flex;align-items:center;justify-content:center;padding:8px;background:#07090e;overflow:hidden;}
+.vc-card-img-wrap img{max-width:100%;max-height:72vh;object-fit:contain;border-radius:8px;}
+.vc-card-foot{padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px;border-top:1px solid rgba(255,255,255,0.08);font-size:12px;color:rgba(255,255,255,0.75);}
+.vc-choose-btn{padding:6px 14px;border-radius:999px;border:none;background:#10b981;color:#fff;font-weight:600;font-size:12px;cursor:pointer;}
+.vc-choose-btn:disabled{opacity:.5;cursor:default;}
+.vc-slider-stage{position:relative;display:inline-block;max-width:92vw;max-height:76vh;user-select:none;border-radius:12px;overflow:hidden;border:1px solid rgba(255,255,255,0.18);background:#07090e;}
+.vc-slider-base{display:block;max-width:92vw;max-height:76vh;width:auto;height:auto;pointer-events:none;}
+.vc-slider-top-wrap{position:absolute;inset:0;overflow:hidden;pointer-events:none;}
+.vc-slider-top-wrap img{display:block;width:100%;height:100%;object-fit:contain;pointer-events:none;}
+.vc-slider-line{position:absolute;top:0;bottom:0;width:2px;background:#fff;box-shadow:0 0 8px rgba(0,0,0,0.8);pointer-events:none;transform:translateX(-1px);}
+.vc-slider-knob{position:absolute;top:50%;width:34px;height:34px;border-radius:50%;background:#fff;color:#111;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:14px;transform:translate(-50%,-50%);box-shadow:0 2px 10px rgba(0,0,0,0.5);pointer-events:none;}
+.vc-slider-range{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:ew-resize;margin:0;}
+.vc-slider-tag{position:absolute;top:12px;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:rgba(0,0,0,0.68);color:#fff;pointer-events:none;}
+.vc-slider-tag.left{left:12px;border:1px solid rgba(245,158,11,0.6);}
+.vc-slider-tag.right{right:12px;border:1px solid rgba(99,102,241,0.6);}
 </style>
 </head>
 <body>
@@ -15364,6 +15397,7 @@ function renderImageVersions(payload) {
         <i class="fa-solid fa-up-right-and-down-left-from-center image-version-arrow" aria-hidden="true"></i>
       </button>
       <div class="image-version-actions">
+        <button class="image-version-activate" type="button" data-version-compare-index="${index}" aria-label="与当前版本同框对比"><span>⚖️ 对比</span></button>
         <button class="image-version-activate" type="button" data-version-activate-index="${index}" aria-label="将${escapeAttr(versionLabel)}设为当前版本"><i class="fa-solid fa-arrow-right-arrow-left" aria-hidden="true"></i><span>设为当前</span></button>
         <button class="image-version-delete" type="button" data-version-delete-index="${index}" aria-label="删除${escapeAttr(versionLabel)}" title="仅删除这个历史版本，不影响当前图片"><i class="fa-regular fa-trash-can" aria-hidden="true"></i><span>删除</span></button>
       </div>
@@ -15375,6 +15409,11 @@ function renderImageVersions(payload) {
     button.addEventListener('click', () => {
       const item = items[Number(button.dataset.versionPreviewIndex)];
       if (item && item.image_url) openFullscreenImg(item.image_url);
+    });
+  });
+  list.querySelectorAll('[data-version-compare-index]').forEach(button => {
+    button.addEventListener('click', () => {
+      openVersionCompare(null, Number(button.dataset.versionCompareIndex));
     });
   });
   list.querySelectorAll('[data-version-activate-index]').forEach(button => {
@@ -15619,6 +15658,8 @@ function openModal(e, returnFocusTarget = null) {
     + `<option value="qwen">重画:Qwen</option>`
     + `</select>`;
   metaHtml += renderRerollButton(e, {id: "modalRerollBtn", modal: true});
+  metaHtml += `<button type="button" id="modalPkBtn" class="meta-tag" onclick="pkModalImage(event)" title="一键用 GPT Image 和 Nano Banana 3 各画一张并自动弹出对比" style="cursor:pointer;padding:2px 8px;border-radius:999px;background:rgba(245,158,11,0.2);color:#fbbf24;border:1px solid rgba(245,158,11,0.45);font-size:12px;">⚔️ 双模型PK</button>`;
+  metaHtml += `<button type="button" id="modalCompareBtn" class="meta-tag" onclick="openVersionCompare(event, 0)" title="与历史版本左右并排/滑块同框对比" style="cursor:pointer;padding:2px 8px;border-radius:999px;background:rgba(99,102,241,0.22);color:#c7d2fe;border:1px solid rgba(99,102,241,0.45);font-size:12px;">⚖️ 同框对比</button>`;
   document.getElementById("modalMeta").innerHTML = metaHtml;
   document.getElementById("modalMeta").style.display = metaHtml ? "flex" : "none";
   const outfitMagicBtn = e.image_filename
@@ -24255,6 +24296,198 @@ function copyLiveLogs() {
 
 // ESC 关闭
 document.addEventListener('keydown', function(e) { if (e.key === 'Escape') { closeScheduleSendMenu(); closeScheduleEgg(); closeCharacterGalleryPicker(); closeCharacterDetail(); closePrompt(); closeLiveLogs(); if (typeof closeVideoPlayCard === 'function') closeVideoPlayCard(); if (typeof closeVideoHistory === 'function') closeVideoHistory(); } });
+</script>
+<div id="versionCompareOverlay" class="vc-overlay" role="dialog" aria-modal="true" aria-label="图片版本同框对比">
+  <div class="vc-header">
+    <div class="vc-title">⚖️ 版本同框对比</div>
+    <div class="vc-controls">
+      <select id="vcVersionSelect" class="vc-select" onchange="selectCompareVersion(Number(this.value))"></select>
+      <button type="button" id="vcModeSideBtn" class="vc-pill active" onclick="setCompareMode('side')">并排对比</button>
+      <button type="button" id="vcModeSliderBtn" class="vc-pill" onclick="setCompareMode('slider')">滑块分屏</button>
+      <button type="button" class="vc-close" onclick="closeVersionCompare()" aria-label="关闭对比">✕</button>
+    </div>
+  </div>
+  <div id="vcBody" class="vc-body"></div>
+</div>
+<script>
+const _vcState = { mode: 'side', items: [], index: 0, currentUrl: '', currentLabel: '', currentSize: '', sliderPct: 50 };
+
+function closeVersionCompare() {
+  const el = document.getElementById('versionCompareOverlay');
+  if (el) el.classList.remove('open');
+}
+
+function setCompareMode(mode) {
+  _vcState.mode = mode === 'slider' ? 'slider' : 'side';
+  document.getElementById('vcModeSideBtn')?.classList.toggle('active', _vcState.mode === 'side');
+  document.getElementById('vcModeSliderBtn')?.classList.toggle('active', _vcState.mode === 'slider');
+  renderVersionCompare();
+}
+
+function selectCompareVersion(idx) {
+  _vcState.index = Math.max(0, Math.min(idx, Math.max(0, _vcState.items.length - 1)));
+  renderVersionCompare();
+}
+
+function updateCompareSlider(val) {
+  const pct = Math.max(0, Math.min(100, Number(val) || 50));
+  _vcState.sliderPct = pct;
+  const topWrap = document.getElementById('vcSliderTopWrap');
+  const line = document.getElementById('vcSliderLine');
+  const knob = document.getElementById('vcSliderKnob');
+  if (topWrap) topWrap.style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
+  if (line) line.style.left = pct + '%';
+  if (knob) knob.style.left = pct + '%';
+}
+
+async function chooseCompareRightVersion() {
+  const item = _vcState.items[_vcState.index];
+  if (!item) return;
+  const btn = document.getElementById('vcChooseRightBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '切换中...'; }
+  try {
+    await activateImageVersion(item, btn);
+    closeVersionCompare();
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '✓ 改用此版本'; }
+  }
+}
+
+function renderVersionCompare() {
+  const body = document.getElementById('vcBody');
+  const item = _vcState.items[_vcState.index];
+  if (!body || !item) return;
+  const rightSize = item.width && item.height ? `${item.width} × ${item.height}` : '';
+  const rightTime = typeof imageVersionTimestamp === 'function' ? imageVersionTimestamp(item) : (item.created_at || '');
+  const rightModel = String(item.model_name || item.model || '').trim();
+  const rightLabel = rightModel ? `历史版 · ${rightModel}` : `历史版 #${_vcState.index + 1}`;
+  const leftLabel = _vcState.currentLabel || '当前版本';
+
+  if (_vcState.mode === 'side') {
+    body.innerHTML = `<div class="vc-side-grid">
+      <div class="vc-card">
+        <div class="vc-card-head">
+          <span class="vc-badge left">当前 · ${escapeHtml(leftLabel)}</span>
+          <span>${escapeHtml(_vcState.currentSize)}</span>
+        </div>
+        <div class="vc-card-img-wrap"><img src="${escapeAttr(_vcState.currentUrl)}" alt="当前版本"></div>
+        <div class="vc-card-foot"><span>当前画廊展示版本</span><span style="color:#fbbf24;font-weight:600;">✓ 当前已选用</span></div>
+      </div>
+      <div class="vc-card">
+        <div class="vc-card-head">
+          <span class="vc-badge right">${escapeHtml(rightLabel)}</span>
+          <span>${escapeHtml([rightSize, rightTime].filter(Boolean).join(' · '))}</span>
+        </div>
+        <div class="vc-card-img-wrap"><img src="${escapeAttr(item.image_url || '')}" alt="历史版本"></div>
+        <div class="vc-card-foot"><span>旧版本（点击可切换为当前封面）</span><button type="button" id="vcChooseRightBtn" class="vc-choose-btn" onclick="chooseCompareRightVersion()">✓ 改用此版本</button></div>
+      </div>
+    </div>`;
+  } else {
+    const pct = _vcState.sliderPct;
+    body.innerHTML = `<div style="display:flex;flex-direction:column;align-items:center;gap:12px;">
+      <div class="vc-slider-stage">
+        <img class="vc-slider-base" src="${escapeAttr(item.image_url || '')}" alt="历史版本">
+        <div id="vcSliderTopWrap" class="vc-slider-top-wrap" style="clip-path:inset(0 ${100 - pct}% 0 0);">
+          <img src="${escapeAttr(_vcState.currentUrl)}" alt="当前版本">
+        </div>
+        <div id="vcSliderLine" class="vc-slider-line" style="left:${pct}%;"></div>
+        <div id="vcSliderKnob" class="vc-slider-knob" style="left:${pct}%;">⇄</div>
+        <span class="vc-slider-tag left">左：当前 (${escapeHtml(leftLabel)})</span>
+        <span class="vc-slider-tag right">右：${escapeHtml(rightLabel)}</span>
+        <input type="range" class="vc-slider-range" min="0" max="100" value="${pct}" oninput="updateCompareSlider(this.value)">
+      </div>
+      <div style="display:flex;align-items:center;gap:12px;font-size:12px;color:rgba(255,255,255,0.75);">
+        <span>左右拖动中间滑块逐像素对比</span>
+        <button type="button" id="vcChooseRightBtn" class="vc-choose-btn" onclick="chooseCompareRightVersion()">✓ 改用右侧版本</button>
+      </div>
+    </div>`;
+  }
+}
+
+async function openVersionCompare(event, preferredIndex = 0) {
+  if (event) event.stopPropagation();
+  const imgId = String(currentModalImg || '').trim();
+  if (!imgId) return;
+  try {
+    const resp = await fetch(`${API}/api/images/${encodeURIComponent(imgId)}/versions`);
+    const payload = await resp.json().catch(() => ({}));
+    const items = Array.isArray(payload.items) ? payload.items : [];
+    if (!items.length) {
+      showToast('暂无可对比的历史版本，可以先点「⚔️ 双模型PK」或切模型重画一张！');
+      return;
+    }
+    const modalImgEl = document.getElementById('modalImg');
+    const entry = (typeof allImages !== 'undefined' && Array.isArray(allImages))
+      ? (allImages.find(x => x && (x.image_filename === imgId || x.id === imgId)) || {})
+      : {};
+    _vcState.items = items;
+    _vcState.index = Math.max(0, Math.min(Number(preferredIndex) || 0, items.length - 1));
+    _vcState.currentUrl = (modalImgEl && modalImgEl.src) ? modalImgEl.src : `/images/${encodeURIComponent(imgId)}?t=${Date.now()}`;
+    _vcState.currentLabel = String(entry.model_name || entry.image_model || '当前图').trim();
+    _vcState.currentSize = entry.width && entry.height ? `${entry.width} × ${entry.height}` : '';
+    const sel = document.getElementById('vcVersionSelect');
+    if (sel) {
+      sel.innerHTML = items.map((it, idx) => {
+        const ts = typeof imageVersionTimestamp === 'function' ? imageVersionTimestamp(it) : '';
+        const sz = it.width && it.height ? `${it.width}×${it.height}` : '';
+        return `<option value="${idx}">对比历史 #${idx + 1}${sz ? ' · ' + sz : ''}${ts ? ' · ' + ts : ''}</option>`;
+      }).join('');
+      sel.value = String(_vcState.index);
+    }
+    document.getElementById('versionCompareOverlay')?.classList.add('open');
+    renderVersionCompare();
+  } catch (err) {
+    showToast('❌ 加载版本失败: ' + err.message);
+  }
+}
+
+async function pkModalImage(event) {
+  if (event) event.stopPropagation();
+  const imgId = String(currentModalImg || '').trim();
+  if (!imgId) return;
+  const btn = document.getElementById('modalPkBtn');
+  if (btn && btn.disabled) return;
+  if (btn) { btn.disabled = true; btn.textContent = '⚔️ PK生成中...'; }
+  showToast('⚔️ 正在双模型 PK（依次生成 GPT Image 和 Nano Banana 3），请稍候约 1 分钟...');
+  try {
+    const res = await fetchWithTimeout(`${API}/api/images/${encodeURIComponent(imgId)}/pk`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({})
+    }, IMAGE_OPERATION_TIMEOUT_MS * 2, '双模型 PK 超时，请稍后刷新查看版本');
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.error) {
+      showToast('❌ 双模型 PK 失败' + (data.error ? ': ' + data.error : ''));
+      return;
+    }
+    const oldImgId = data.replaced_image_filename || imgId;
+    const revision = imageRevisionToken(data.image_revision) || String(Date.now());
+    const stableImageUrl = withImageRevision(`/images/${encodeURIComponent(oldImgId)}`, revision);
+    const fresh = Object.assign({}, data, {
+      image_filename: oldImgId,
+      image_url: stableImageUrl,
+      image_path: stableImageUrl,
+      id: oldImgId
+    });
+    replaceLocalImage(oldImgId, fresh);
+    renderActivePhotoView();
+    updateBadges();
+    openModal(fresh);
+    showToast('⚔️ 双模型 PK 完成！已自动打开左右对比视图');
+    setTimeout(() => openVersionCompare(null, 0), 250);
+  } catch (e) {
+    showToast('❌ ' + e.message);
+  } finally {
+    const activeBtn = document.getElementById('modalPkBtn');
+    if (activeBtn) { activeBtn.disabled = false; activeBtn.textContent = '⚔️ 双模型PK'; }
+  }
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && document.getElementById('versionCompareOverlay')?.classList.contains('open')) {
+    closeVersionCompare();
+  }
+});
 </script>
 </body>
 </html>

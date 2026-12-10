@@ -540,6 +540,7 @@ class PortraitGalleryApp(OutfitApprovalMixin):
             self.scheduler_gen.select_xiaohongshu_outfit_image
         )
         self.web_server.on_reroll_image = self.reroll_image
+        self.web_server.on_pk_reroll_image = self.pk_reroll_image
         self.web_server.on_edit_image = self.edit_image
 
         # APScheduler
@@ -3602,6 +3603,25 @@ class PortraitGalleryApp(OutfitApprovalMixin):
             effective_target,
             schedule_changed,
         )
+        return result
+
+    async def pk_reroll_image(self, image_filename: str) -> dict:
+        """Generate both GPT Image and Nano Banana 3 versions on one card for side-by-side PK."""
+        outcomes = {}
+        last_ok = None
+        for eng in ("gptimage", "vertex"):
+            res = await self.reroll_image(image_filename, engine_override=eng)
+            outcomes[eng] = {
+                "ok": bool(res and res.get("status") == "ok"),
+                "model_name": (res or {}).get("model_name", ""),
+                "error": (res or {}).get("error", "") if not (res and res.get("status") == "ok") else "",
+            }
+            if res and res.get("status") == "ok":
+                last_ok = res
+        if not last_ok:
+            return {"status": "failed", "error": "pk_both_failed", "pk_outcomes": outcomes}
+        result = dict(last_ok)
+        result["pk_outcomes"] = outcomes
         return result
 
     async def reroll_image(self, image_filename: str, *, engine_override: str = "") -> dict:

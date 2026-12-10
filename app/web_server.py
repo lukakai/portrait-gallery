@@ -582,6 +582,7 @@ class GalleryServer:
         self.on_generate_character_reference = None
         self.on_generate_group = None
         self.on_reroll_image = None
+        self.on_pk_reroll_image = None
         self.on_edit_image = None
         self.on_list_photo_jobs = None
         self.on_refresh_schedule = None
@@ -885,6 +886,7 @@ class GalleryServer:
         return path.endswith((
             "/generate-reference",
             "/reroll",
+            "/pk",
             "/edit",
             "/wardrobe-image",
         ))
@@ -1043,6 +1045,7 @@ class GalleryServer:
             self.handle_register_image_video,
         )
         self.app.router.add_post("/api/images/{img_id}/reroll", self.handle_reroll_image)
+        self.app.router.add_post("/api/images/{img_id}/pk", self.handle_pk_reroll_image)
         self.app.router.add_post("/api/images/{img_id}/edit", self.handle_edit_image)
         self.app.router.add_post("/api/images/{img_id}/favorite", self.handle_toggle_favorite)
         self.app.router.add_post("/api/images/{img_id}/send", self.handle_send_image)
@@ -18736,6 +18739,41 @@ JSON 格式：
             return web.json_response(normalized)
         except Exception as e:
             logger.error(f"Reroll image error: {e}")
+            return web.json_response({"error": str(e)}, status=500)
+
+    async def handle_pk_reroll_image(self, request: web.Request):
+        """Generate both GPT Image and Nano Banana 3 versions for side-by-side comparison."""
+        try:
+            img_id = self._normalize_gallery_image_filename(
+                request.match_info.get("img_id", "")
+            )
+        except ValueError:
+            return web.json_response({"error": "invalid_filename"}, status=400)
+        if not self.on_pk_reroll_image:
+            return web.json_response({"error": "pk_unavailable"}, status=503)
+        pk_reroll = self.on_pk_reroll_image
+        try:
+            entry = await self._run_image_mutation(
+                img_id,
+                lambda: pk_reroll(img_id),
+            )
+            if not entry or entry.get("status") != "ok":
+                error = (entry or {}).get("error") or "generate_failed"
+                status = 404 if error == "not_found" else 500
+                return web.json_response({"error": error, "pk_outcomes": (entry or {}).get("pk_outcomes", {})}, status=status)
+            metadata = self._load_image_metadata()
+            normalized = self._enrich_photo_schedule_time(entry, metadata)
+            current_path = self._image_file_path(img_id)
+            if current_path:
+                self._image_info_cache.pop(str(current_path), None)
+            normalized["image_revision"] = (
+                self._image_revision_token(img_id)
+                or str(int(time.time() * 1000))
+            )
+            normalized["pk_outcomes"] = entry.get("pk_outcomes", {})
+            return web.json_response(normalized)
+        except Exception as e:
+            logger.error(f"PK reroll image error: {e}")
             return web.json_response({"error": str(e)}, status=500)
 
     async def handle_edit_image(self, request: web.Request):
