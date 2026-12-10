@@ -3657,6 +3657,17 @@ class PortraitGalleryApp(OutfitApprovalMixin):
             prompt = build_precision_image_edit_prompt(edit_target, edit_instruction)
         schedule_time = (original.get("schedule_time") or meta.get("schedule_time") or "").strip()
         original_source = (original.get("source") or meta.get("source") or "").strip()
+        if not schedule_time and original_source in TODAY_PHOTO_SOURCES:
+            slot_hhmm = str(original.get("time") or "").strip()
+            day_rec = all_data.get(str(original.get("date") or self._today().isoformat()), {})
+            sched_txt = str(day_rec.get("schedule") or day_rec.get("schedule_prompt") or "") if isinstance(day_rec, dict) else ""
+            if slot_hhmm and sched_txt:
+                for h_s, m_s, act in re.findall(r"(\d{1,2}):(\d{2})\s*(.*)", sched_txt):
+                    if f"{int(h_s):02d}:{int(m_s):02d}" == slot_hhmm:
+                        schedule_time = f"{slot_hhmm} {act.strip()}".strip()
+                        break
+                if not schedule_time:
+                    schedule_time = slot_hhmm
         is_scheduled_reroll = (
             not is_precision_edit
             and original_source in TODAY_PHOTO_SOURCES
