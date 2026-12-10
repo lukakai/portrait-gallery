@@ -15612,6 +15612,12 @@ function openModal(e, returnFocusTarget = null) {
   if (fileSizeLabel) metaHtml += `<span class="meta-tag">${escapeHtml(fileSizeLabel)}</span>`;
   const generationTimeLabel = displayGenerationTimeMeta(e);
   if (generationTimeLabel) metaHtml += `<span class="meta-tag">${escapeHtml(generationTimeLabel)}</span>`;
+  metaHtml += `<select id="modalRerollEngine" class="meta-tag" title="切换模型重画对比（保留旧版本）" style="cursor:pointer;padding:2px 6px;border-radius:999px;background:rgba(255,255,255,0.12);color:inherit;border:1px solid rgba(255,255,255,0.22);font-size:12px;" onclick="event.stopPropagation()">`
+    + `<option value="">重画:原模型</option>`
+    + `<option value="vertex">重画:🍌 Banana 3</option>`
+    + `<option value="gptimage">重画:GPT Image</option>`
+    + `<option value="qwen">重画:Qwen</option>`
+    + `</select>`;
   metaHtml += renderRerollButton(e, {id: "modalRerollBtn", modal: true});
   document.getElementById("modalMeta").innerHTML = metaHtml;
   document.getElementById("modalMeta").style.display = metaHtml ? "flex" : "none";
@@ -16512,10 +16518,11 @@ async function rerollImage(imgId, event, btn, options = {}) {
   setRerollButtonLoading(btn, true);
   showToast("🎲 正在抽一张新图...");
   try {
+    const reqBody = options.engine ? {engine: options.engine} : {};
     const res = await fetchWithTimeout(`${API}/api/images/${encodeURIComponent(imgId)}/reroll`, {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({})
+      body: JSON.stringify(reqBody)
     }, IMAGE_OPERATION_TIMEOUT_MS, '重抽请求超时，后台可能仍在处理，请稍后刷新画廊');
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.error) {
@@ -16552,7 +16559,8 @@ async function rerollImage(imgId, event, btn, options = {}) {
 }
 
 async function rerollModalImage(event) {
-  return rerollImage(currentModalImg, event, document.getElementById("modalRerollBtn"), {openFreshModal: true});
+  const engine = document.getElementById("modalRerollEngine")?.value || "";
+  return rerollImage(currentModalImg, event, document.getElementById("modalRerollBtn"), {openFreshModal: true, engine});
 }
 
 // ===== Delete & Share =====

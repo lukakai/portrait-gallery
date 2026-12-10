@@ -3011,6 +3011,8 @@ class PortraitGalleryApp(OutfitApprovalMixin):
     @staticmethod
     def _engine_from_model_name(model_name: str) -> str:
         name = (model_name or "").strip().lower()
+        if "nano-banana-3" in name or "banana-3" in name or "banana 3" in name:
+            return "vertex"
         if "qwen-image-2.1" in name:
             return "qwen"
         if "gitee" in name or "z-image" in name:
@@ -3602,7 +3604,7 @@ class PortraitGalleryApp(OutfitApprovalMixin):
         )
         return result
 
-    async def reroll_image(self, image_filename: str) -> dict:
+    async def reroll_image(self, image_filename: str, *, engine_override: str = "") -> dict:
         """Replace the current card image and keep the previous image as a version."""
         store = ScheduleStore(self.data_dir)
         all_data = store.load()
@@ -3679,9 +3681,13 @@ class PortraitGalleryApp(OutfitApprovalMixin):
             or original.get("image_model", "")
             or original.get("model_name", "")
         )
-        engine = self._engine_from_model_name(raw_model_name)
-        engine = engine or self.image_gen.default_engine or "gptimage"
-        if is_precision_edit:
+        requested_override = str(engine_override or "").strip().lower()
+        if requested_override in {"vertex", "gptimage", "qwen"}:
+            engine = requested_override
+        else:
+            engine = self._engine_from_model_name(raw_model_name)
+            engine = engine or self.image_gen.effective_default_engine() or "gptimage"
+        if is_precision_edit and not requested_override:
             engine = "gptimage"
             if self._engine_from_model_name(raw_model_name) != "gptimage":
                 raw_model_name = ""
@@ -3700,7 +3706,7 @@ class PortraitGalleryApp(OutfitApprovalMixin):
                 "selection_mode": "precision_edit",
                 "selection_reason": f"precision_edit:{edit_target or 'image'}",
             }
-        elif engine == "gptimage":
+        elif engine in {"gptimage", "vertex", "qwen"}:
             original_ref_image = self._resolve_reroll_reference_image(original, meta)
         is_custom_source = original_source in {"custom", "hermes_api"}
         custom_ref_mode = str(original.get("custom_ref_mode") or "").strip().lower()
@@ -3712,7 +3718,7 @@ class PortraitGalleryApp(OutfitApprovalMixin):
             or original_selected_reference
         )
         custom_ref_image = ""
-        if is_custom_source and has_custom_reference and engine == "gptimage":
+        if is_custom_source and has_custom_reference and engine in {"gptimage", "vertex", "qwen"}:
             custom_ref_image = original_ref_image
             if not custom_ref_image:
                 logger.warning("自定义参考图重抽未找到原参考图，将退回文生图: %s", image_filename)
@@ -3766,7 +3772,7 @@ class PortraitGalleryApp(OutfitApprovalMixin):
         reroll_ref_images = []
         reroll_xiaohongshu_outfit_reference = False
         selected_reference = dict(original_selected_reference) if original_ref_image else {}
-        if engine == "gptimage" and is_scheduled_reroll and original_ref_image:
+        if engine in {"gptimage", "vertex", "qwen"} and is_scheduled_reroll and original_ref_image:
             ref_image = original_ref_image
             reroll_no_auto_style = False
             is_xiaohongshu_schedule_reference = (
@@ -3795,7 +3801,7 @@ class PortraitGalleryApp(OutfitApprovalMixin):
                 image_filename,
                 selected_reference.get("label") or selected_reference.get("filename") or os.path.basename(ref_image),
             )
-        elif engine == "gptimage" and is_scheduled_reroll and reroll_uses_today_schedule:
+        elif engine in {"gptimage", "vertex", "qwen"} and is_scheduled_reroll and reroll_uses_today_schedule:
             schedule_context_entry = self._today_schedule_entry()
             selected_reference, reroll_ref_images = (
                 await self._xiaohongshu_schedule_generation_reference(

@@ -18692,10 +18692,27 @@ JSON 格式：
         if not self.on_reroll_image:
             return web.json_response({"error": "reroll_unavailable"}, status=503)
         reroll_image = self.on_reroll_image
+        requested_engine = ""
+        if request.can_read_body:
+            try:
+                body = await request.json()
+                if isinstance(body, dict):
+                    raw_engine = str(body.get("engine") or "").strip().lower()
+                    if raw_engine in {"vertex", "gptimage", "qwen"}:
+                        requested_engine = raw_engine
+                    elif raw_engine:
+                        return web.json_response({"error": "invalid_engine"}, status=400)
+            except Exception:
+                pass
         try:
+            def _invoke_reroll():
+                if requested_engine:
+                    return reroll_image(img_id, engine_override=requested_engine)
+                return reroll_image(img_id)
+
             entry = await self._run_image_mutation(
                 img_id,
-                lambda: reroll_image(img_id),
+                _invoke_reroll,
             )
             if not entry or entry.get("status") != "ok":
                 error = (entry or {}).get("error") or "generate_failed"
