@@ -3660,7 +3660,7 @@ class PortraitGalleryApp(OutfitApprovalMixin):
         is_scheduled_reroll = (
             not is_precision_edit
             and original_source in TODAY_PHOTO_SOURCES
-            and bool(schedule_time)
+            and (bool(schedule_time) or original_source == "cron")
         )
         if not prompt and not is_scheduled_reroll:
             return {"status": "failed", "error": "prompt_missing"}
@@ -3801,8 +3801,8 @@ class PortraitGalleryApp(OutfitApprovalMixin):
                 image_filename,
                 selected_reference.get("label") or selected_reference.get("filename") or os.path.basename(ref_image),
             )
-        elif engine in {"gptimage", "vertex", "qwen"} and is_scheduled_reroll and reroll_uses_today_schedule:
-            schedule_context_entry = self._today_schedule_entry()
+        elif engine in {"gptimage", "vertex", "qwen"} and is_scheduled_reroll:
+            schedule_context_entry = self._today_schedule_entry(str(original_date))
             selected_reference, reroll_ref_images = (
                 await self._xiaohongshu_schedule_generation_reference(
                     str(original_date),

@@ -1255,7 +1255,7 @@ def generate(
             if theme in DAILY_THEMES
             else (prompt_override or resolved_prompt)
         )
-        fallback_kwargs = (
+        extra_sync_kwargs = (
             {
                 "generation_mode": "img2img",
                 "requested_generation_mode": "img2img",
@@ -1264,7 +1264,16 @@ def generate(
                 "fallback_used": True,
             }
             if qwen_fallback_used
-            else {}
+            else (
+                {
+                    "generation_mode": "img2img" if (ref_image or ref_images) else "text2img",
+                    "requested_generation_mode": "img2img" if (ref_image or ref_images) else "text2img",
+                    "ref_image": ref_image or (ref_images[0] if ref_images else ""),
+                    "requested_ref_image": ref_image or (ref_images[0] if ref_images else ""),
+                }
+                if engine == "vertex" and (ref_image or ref_images)
+                else {}
+            )
         )
         sync_to_gallery(path, os.path.basename(path), theme, actual_style,
                         prompt=gallery_prompt,
@@ -1274,7 +1283,7 @@ def generate(
                         schedule_time=schedule_raw,
                         outfit_style=_gallery_outfit_style_for_source(source, actual_style, schedule_date),
                         schedule_date=schedule_date,
-                        **fallback_kwargs)
+                        **extra_sync_kwargs)
 
     return path
 
