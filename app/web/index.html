@@ -8790,13 +8790,69 @@ textarea:focus-visible,
           <div class="sk-engine-group-head">
             <div>
               <span class="sk-engine-group-title" id="skImageGroupTitle"><i class="fa-regular fa-image" aria-hidden="true"></i>图片生成</span>
-              <span class="sk-engine-group-desc">GPT Image 主引擎、Qwen 图生图和多端点配置集中在这里</span>
+              <span class="sk-engine-group-desc">支持自由切换主生图引擎（默认 Nano Banana 3、次选 GPT Image、Qwen）</span>
             </div>
             <span class="sk-engine-group-status" id="skImageGroupStatus">加载中...</span>
           </div>
           <div class="sk-provider-label">
+            <span>Nano Banana 3（Google Vertex AI）</span>
+            <small>默认主引擎 · 自动回退次选 GPT</small>
+          </div>
+          <div class="sk-engine-grid sk-engine-grid--three">
+            <div class="sk-field">
+              <label for="skImageEngine">主生图引擎</label>
+              <select id="skImageEngine">
+                <option value="vertex">Nano Banana 3（Vertex AI · 默认）</option>
+                <option value="gptimage">GPT Image</option>
+                <option value="qwen">Qwen-Image-2.1（ComfyUI）</option>
+              </select>
+              <div class="sk-desc">所有定时生图与手动生图默认使用此引擎；保存后下次生图生效</div>
+            </div>
+            <div class="sk-field">
+              <label for="skVertexImageSize">Banana 3 分辨率</label>
+              <select id="skVertexImageSize">
+                <option value="2K">2K 高清（约 $0.067/张）</option>
+                <option value="1K">1K 省额度（约 $0.034/张）</option>
+                <option value="4K">4K 超清</option>
+              </select>
+              <div class="sk-desc">74 天迎新赠金期间推荐 2K，之后可一键切 1K 免费用每月 $10 赠金</div>
+            </div>
+            <div class="sk-field">
+              <label for="skVertexProjectId">Vertex Project ID</label>
+              <input type="text" id="skVertexProjectId" placeholder="project-cdee42a3-a492-440c-854">
+              <div class="sk-desc">绑定了赠金结算账号的 GCP 项目 ID（走本地 ADC 凭证）</div>
+            </div>
+            <div class="sk-field">
+              <label for="skVertexImageModel">Vertex 模型 ID</label>
+              <input type="text" id="skVertexImageModel" placeholder="gemini-nano-banana-3">
+              <div class="sk-desc">默认 gemini-nano-banana-3</div>
+            </div>
+            <div class="sk-field sk-engine-option-field">
+              <div class="sk-gitee-fallback-inline">
+                <div class="sk-gitee-fallback-copy">
+                  <span class="sk-gitee-fallback-title">次选自动回退 GPT</span>
+                  <span class="sk-gitee-fallback-hint">Nano Banana 3 失败时自动回退到 GPT Image</span>
+                </div>
+                <label class="sk-switch" for="skVertexFallbackToGpt" aria-label="Banana 3 失败时自动回退 GPT Image">
+                  <input type="checkbox" id="skVertexFallbackToGpt" checked>
+                  <span class="sk-switch-knob"></span>
+                </label>
+              </div>
+            </div>
+            <div class="sk-field sk-engine-option-field">
+              <div class="sk-gitee-fallback-inline">
+                <div class="sk-gitee-fallback-copy">
+                  <span class="sk-gitee-fallback-title">Vertex AI 连接</span>
+                  <span class="sk-gitee-fallback-hint">测试本机 ADC 凭证与 Nano Banana 3 连通性</span>
+                  <div class="sk-status" id="skVertexHealthStatus">○ 未检测</div>
+                </div>
+                <button type="button" class="sk-llm-test-btn" id="skVertexHealthBtn" onclick="testVertexHealth()">测试连接</button>
+              </div>
+            </div>
+          </div>
+          <div class="sk-provider-label">
             <span>GPT Image</span>
-            <small>主生图引擎</small>
+            <small>次选回退 / 可切换为主引擎</small>
           </div>
           <div class="sk-engine-grid">
             <div class="sk-field">
@@ -20042,6 +20098,26 @@ async function loadSettingsStatus() {
       gptBaseUrlStatus.textContent = "○ 必填";
       gptBaseUrlStatus.className = "sk-status unset";
     }
+    const imageEngineEl = document.getElementById("skImageEngine");
+    if (imageEngineEl) {
+      imageEngineEl.value = data.image_engine || "vertex";
+    }
+    const vertexSizeEl = document.getElementById("skVertexImageSize");
+    if (vertexSizeEl) {
+      vertexSizeEl.value = data.vertex_image_size || "2K";
+    }
+    const vertexProjEl = document.getElementById("skVertexProjectId");
+    if (vertexProjEl) {
+      vertexProjEl.value = data.vertex_project_id || "";
+    }
+    const vertexModelEl = document.getElementById("skVertexImageModel");
+    if (vertexModelEl) {
+      vertexModelEl.value = data.vertex_image_model || "gemini-nano-banana-3";
+    }
+    const vertexFbEl = document.getElementById("skVertexFallbackToGpt");
+    if (vertexFbEl) {
+      vertexFbEl.checked = data.vertex_fallback_to_gpt !== false;
+    }
     const qwenBaseUrlEl = document.getElementById("skQwenBaseUrl");
     const qwenBaseUrlStatus = document.getElementById("skQwenBaseUrlStatus");
     const qwenTimeoutEl = document.getElementById("skQwenTimeout");
@@ -20717,6 +20793,43 @@ async function testQwenHealth() {
   }
 }
 
+async function testVertexHealth() {
+  const btn = document.getElementById("skVertexHealthBtn");
+  const statusEl = document.getElementById("skVertexHealthStatus");
+  const proj = document.getElementById("skVertexProjectId")?.value.trim() || "";
+  const model = document.getElementById("skVertexImageModel")?.value.trim() || "";
+  if (btn) btn.disabled = true;
+  if (statusEl) {
+    statusEl.textContent = "⏳ 检测中...";
+    statusEl.className = "sk-status unset";
+  }
+  try {
+    const qs = new URLSearchParams();
+    if (proj) qs.set("project_id", proj);
+    if (model) qs.set("model", model);
+    const resp = await fetch("/api/vertex/health" + (qs.toString() ? "?" + qs.toString() : ""));
+    const res = await resp.json();
+    if (resp.ok && res.status === "ok") {
+      if (statusEl) {
+        statusEl.textContent = `✓ 已连通 (${res.model} · ${res.image_size})`;
+        statusEl.className = "sk-status set";
+      }
+    } else {
+      if (statusEl) {
+        statusEl.textContent = "✗ " + (res.error || "连接失败");
+        statusEl.className = "sk-status unset";
+      }
+    }
+  } catch (err) {
+    if (statusEl) {
+      statusEl.textContent = "✗ 请求失败: " + err;
+      statusEl.className = "sk-status unset";
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function saveSettings() {
   const gptKey = document.getElementById("skGptKey").value.trim();
   const gptBaseUrlEl = document.getElementById("skGptBaseUrl");
@@ -20746,9 +20859,16 @@ async function saveSettings() {
   const grokVideoModel = grokVideoModelEl.value.trim();
   const grokVideoDuration = grokVideoDurationEl ? grokVideoDurationEl.value.trim() : "";
   const grokVideoResolution = grokVideoResolutionEl ? grokVideoResolutionEl.value.trim() : "";
+  const imageEngine = document.getElementById("skImageEngine")?.value || "vertex";
+  const vertexProjectId = document.getElementById("skVertexProjectId")?.value.trim() || "";
+  const vertexImageModel = document.getElementById("skVertexImageModel")?.value.trim() || "gemini-nano-banana-3";
+  const vertexImageSize = document.getElementById("skVertexImageSize")?.value || "2K";
+  const vertexFallbackToGpt = Boolean(document.getElementById("skVertexFallbackToGpt")?.checked);
   const missing = [];
-  requireSettingsValue("GPT Image Base URL", gptBaseUrl, missing);
-  if (!gptKey && !hasSavedSecret("gpt_key")) missing.push("GPT Image Key");
+  if (imageEngine === "gptimage") {
+    requireSettingsValue("GPT Image Base URL", gptBaseUrl, missing);
+    if (!gptKey && !hasSavedSecret("gpt_key")) missing.push("GPT Image Key");
+  }
   if (qwenBaseUrl && !/^https?:\/\/[^\s]+$/i.test(qwenBaseUrl)) {
     showToast("Qwen ComfyUI 地址格式不正确", 7000);
     return;
@@ -20771,6 +20891,11 @@ async function saveSettings() {
   try {
     const body = {};
     body.validate_required_config = true;
+    body.image_engine = imageEngine;
+    body.vertex_project_id = vertexProjectId;
+    body.vertex_image_model = vertexImageModel;
+    body.vertex_image_size = vertexImageSize;
+    body.vertex_fallback_to_gpt = vertexFallbackToGpt;
     if (gptKey) body.gpt_key = gptKey;
     body.gpt_base_url = gptBaseUrl;
     body.qwen_base_url = qwenBaseUrl;

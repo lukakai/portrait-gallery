@@ -70,6 +70,7 @@ class ImageGenerator:
     def _fallback_transition(stderr: str) -> Optional[tuple[str, str]]:
         text = str(stderr or "")
         markers = (
+            ("Vertex AI Nano Banana 3 failed, falling back to GPT Image", "vertex", "gptimage"),
             ("GPT Image failed, falling back to Qwen", "gptimage", "qwen"),
             ("GPT Image failed, falling back to Gitee", "gptimage", "gitee"),
             ("Gemini CPA failed, falling back to Gitee", "gemini", "gitee"),
@@ -85,6 +86,7 @@ class ImageGenerator:
         text = str(stderr or "")
         lower = text.lower()
         engine_label = {
+            "vertex": "Nano Banana 3",
             "gptimage": "GPT Image",
             "gitee": "Gitee",
             "gemini": "Gemini",
@@ -126,6 +128,21 @@ class ImageGenerator:
                 return line[:500]
         return "原生图引擎未返回图片"
 
+    def effective_default_engine(self) -> str:
+        """Read runtime primary image engine from api_keys_config.json if configured."""
+        try:
+            keys_path = os.path.join(self.data_dir, "api_keys_config.json")
+            if os.path.isfile(keys_path):
+                import json
+                with open(keys_path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                val = str(data.get("image_engine") or "").strip().lower()
+                if val in {"vertex", "gptimage", "qwen", "gemini"}:
+                    return val
+        except Exception:
+            pass
+        return self.default_engine
+
     async def generate(
         self,
         prompt: str,
@@ -158,7 +175,7 @@ class ImageGenerator:
             return None
         if image_model.lower() in {"qwen-image-2.1", "qwen-image-2.1-q8_0", "qwen"}:
             engine = "qwen"
-        engine = engine or self.default_engine
+        engine = engine or self.effective_default_engine()
         if engine == "qwen":
             timeout = max(timeout, int(self.config.get("image_gen", {}).get("qwen_timeout", 900)) + 90)
         if not timeout:

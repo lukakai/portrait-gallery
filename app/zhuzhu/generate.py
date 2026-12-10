@@ -29,6 +29,10 @@ from core import (
     update_metadata_caption,
 )
 from generate_qwen import generate as generate_with_qwen, MODEL_NAME as QWEN_MODEL_NAME
+from generate_vertex import (
+    generate as generate_with_vertex,
+    DEFAULT_VERTEX_MODEL as VERTEX_MODEL_NAME,
+)
 from generate_gitee import MODEL_NAME as GITEE_MODEL_NAME
 from generate_gitee import generate as generate_with_gitee
 from generate_gptimage import GPTIMAGE_DIRECT_MODEL
@@ -1048,7 +1052,46 @@ def generate(
     gallery_prompt_override = ""
     qwen_fallback_used = False
     qwen_fallback_ref = ""
-    if engine == "qwen":
+    if not engine or engine == "auto":
+        from core import get_image_model as _get_img_cfg
+        configured_engine = str(_get_img_cfg("image_engine", "gptimage") or "gptimage").strip().lower()
+        engine = configured_engine if configured_engine in {"vertex", "gptimage", "qwen", "gemini", "gitee"} else "gptimage"
+    if engine == "vertex":
+        vertex_info: dict = {}
+        path = generate_with_vertex(
+            theme,
+            resolved_prompt,
+            size=size or "",
+            source=source,
+            ref_image=ref_image,
+            ref_images=ref_images,
+            request_info=vertex_info,
+        )
+        if path:
+            used_model = str(vertex_info.get("model_name") or VERTEX_MODEL_NAME)
+        elif not precise_edit:
+            from core import get_image_model as _get_img_cfg
+            fb_raw = str(_get_img_cfg("vertex_fallback_to_gpt", "true") or "true").strip().lower()
+            if fb_raw not in {"0", "false", "no", "off"}:
+                print("Vertex AI Nano Banana 3 failed, falling back to GPT Image", file=sys.stderr, flush=True)
+                path = generate_with_gptimage(
+                    theme,
+                    send=False,
+                    caption=False,
+                    prompt_override=resolved_prompt,
+                    ref_image=ref_image,
+                    ref_images=ref_images,
+                    size=size,
+                    style=actual_style,
+                    prompt_is_final=True,
+                    source=source,
+                    sync_gallery=False,
+                    schedule_time=schedule_raw,
+                    precise_edit=precise_edit,
+                )
+                if path:
+                    used_model = GPTIMAGE_DIRECT_MODEL
+    elif engine == "qwen":
         qwen_info: dict = {}
         path = generate_with_qwen(theme, resolved_prompt, size=size or "", source=source,
                                   ref_image=ref_image, ref_images=ref_images, request_info=qwen_info)
@@ -1239,7 +1282,7 @@ def generate(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="聊天生图主入口")
     parser.add_argument("--theme", choices=ALL_THEMES, default=None)
-    parser.add_argument("--engine", choices=["gitee", "gemini", "gptimage", "qwen"], default="gptimage", help="默认 GPT Image，失败自动降级")
+    parser.add_argument("--engine", choices=["auto", "vertex", "gitee", "gemini", "gptimage", "qwen"], default="", help="生图引擎：留空/auto 按设置页主引擎（默认 Nano Banana 3 / GPT Image）")
     parser.add_argument("--caption", action="store_true")
     parser.add_argument("--send", action="store_true")
     parser.add_argument("--prompt", type=str, default=None, help="自定义描述（自动注入前缀+外貌）")

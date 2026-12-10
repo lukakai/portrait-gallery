@@ -1557,6 +1557,8 @@ def sync_to_gallery(path: str, filename: str, theme: str, style: Optional[str] =
             model_label = "GPT Image"
         elif "z-image" in model_lower or "gitee" in model_lower:
             model_label = "Gitee"
+        elif "nano-banana-3" in model_lower or "banana-3" in model_lower:
+            model_label = "Nano Banana 3"
         elif "gemini" in model_lower:
             model_label = "Gemini"
         else:

@@ -1057,6 +1057,7 @@ class GalleryServer:
         self.app.router.add_get("/api/image-models", self.handle_image_models)
         # Hermes 纯净生图 API（不注入 persona）
         self.app.router.add_get("/api/qwen/health", self.handle_qwen_health)
+        self.app.router.add_get("/api/vertex/health", self.handle_vertex_health)
         self.app.router.add_post("/api/hermes/text-to-image", self.handle_hermes_text_to_image)
         self.app.router.add_post("/api/hermes/image-to-image", self.handle_hermes_image_to_image)
         self.app.router.add_get("/api/hermes/check-update", self.handle_hermes_check_update)
@@ -6455,6 +6456,30 @@ class GalleryServer:
             "gpt_base_url_default": default_gpt_base_url,
             "gpt_model": self._effective_gpt_image_model(keys_config)[0],
             "gpt_model_default": self._effective_gpt_image_model(keys_config)[1],
+            "image_engine": str(
+                keys_config.get("image_engine")
+                or image_config.get("default_engine")
+                or "gptimage"
+            ).strip().lower(),
+            "vertex_project_id": str(
+                keys_config.get("vertex_project_id")
+                or image_config.get("vertex_project_id")
+                or ""
+            ).strip(),
+            "vertex_image_model": str(
+                keys_config.get("vertex_image_model")
+                or image_config.get("vertex_image_model")
+                or "gemini-nano-banana-3"
+            ).strip(),
+            "vertex_image_size": str(
+                keys_config.get("vertex_image_size")
+                or image_config.get("vertex_image_size")
+                or "2K"
+            ).strip().upper(),
+            "vertex_fallback_to_gpt": (
+                str(keys_config.get("vertex_fallback_to_gpt", "true")).strip().lower()
+                not in {"0", "false", "no", "off"}
+            ),
             "qwen_base_url": effective_qwen_base_url,
             "qwen_base_url_local": local_qwen_base_url,
             "qwen_base_url_default": default_qwen_base_url,
@@ -7546,6 +7571,40 @@ class GalleryServer:
                         keys_config.pop("qwen_timeout", None)
                     keys_config.pop("github_api", None)
 
+                    if "image_engine" in body:
+                        raw_eng = str(body.get("image_engine") or "").strip().lower()
+                        if raw_eng in {"vertex", "gptimage", "qwen"}:
+                            keys_config["image_engine"] = raw_eng
+                        elif raw_eng == "":
+                            keys_config.pop("image_engine", None)
+                        else:
+                            return web.json_response(
+                                {"error": "invalid_image_engine", "message": "主生图引擎必须是 vertex、gptimage 或 qwen。"},
+                                status=400,
+                            )
+                    if "vertex_project_id" in body:
+                        vproj = str(body.get("vertex_project_id") or "").strip()
+                        if vproj:
+                            keys_config["vertex_project_id"] = vproj
+                        else:
+                            keys_config.pop("vertex_project_id", None)
+                    if "vertex_image_model" in body:
+                        vmod = str(body.get("vertex_image_model") or "").strip()
+                        if vmod:
+                            keys_config["vertex_image_model"] = vmod
+                        else:
+                            keys_config.pop("vertex_image_model", None)
+                    if "vertex_image_size" in body:
+                        vsize = str(body.get("vertex_image_size") or "2K").strip().upper()
+                        if vsize in {"1K", "2K", "4K"}:
+                            keys_config["vertex_image_size"] = vsize
+                        else:
+                            return web.json_response(
+                                {"error": "invalid_vertex_image_size", "message": "Nano Banana 3 分辨率必须为 1K、2K 或 4K。"},
+                                status=400,
+                            )
+                    if "vertex_fallback_to_gpt" in body:
+                        keys_config["vertex_fallback_to_gpt"] = bool(body.get("vertex_fallback_to_gpt"))
                     if "gpt_key" in body and body["gpt_key"]:
                         keys_config["gpt_key"] = body["gpt_key"]
                     if "gpt_base_url" in body:
@@ -19662,6 +19721,22 @@ JSON 格式：
             return web.json_response(payload)
         except Exception as exc:
             return web.json_response({"status": "unavailable", "engine": "qwen", "error": str(exc)}, status=503)
+
+    async def handle_vertex_health(self, request: web.Request):
+        try:
+            zhuzhu_dir = os.path.join(os.path.dirname(__file__), "zhuzhu")
+            if zhuzhu_dir not in sys.path:
+                sys.path.insert(0, zhuzhu_dir)
+            from generate_vertex import health
+            proj = str(request.query.get("project_id") or "").strip()
+            model = str(request.query.get("model") or "").strip()
+            payload = await asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda: health(project_id=proj, model=model),
+            )
+            return web.json_response(payload)
+        except Exception as exc:
+            return web.json_response({"status": "unavailable", "engine": "vertex", "error": str(exc)}, status=503)
 
     async def handle_hermes_text_to_image(self, request: web.Request):
         """Hermes 纯文生图 API（不注入 persona）"""
