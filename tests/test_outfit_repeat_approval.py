@@ -417,9 +417,9 @@ class SchedulerDeferTest(unittest.TestCase):
         self.assertIn("2026-10-03", entry.outfit_repeat_warning["reason"])
         self.assertNotIn("outfit_repeat_warning", entry.to_dict())  # never persisted unapproved
 
-    def test_defer_does_not_bypass_other_hard_checks(self):
+    def test_defer_ignores_disliked_check_for_xiaohongshu_reference(self):
         entry, _ = self.run_generate(policy="defer", disliked="与「不喜欢」记录相似")
-        self.assertEqual("fallback", entry.source)  # only the repeat check is deferrable
+        self.assertEqual("ok", entry.status)  # curated Xiaohongshu reference bypasses disliked check
 
     def test_default_policy_still_rejects(self):
         entry, _ = self.run_generate(policy="reject")

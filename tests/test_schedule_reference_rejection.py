@@ -83,10 +83,10 @@ class SchedulerFailureRecordTest(unittest.TestCase):
         self.assertIn("2026-10-03", failure["detail"])
         self.assertEqual("favorite_library", failure["reference_selection_source"])
 
-    def test_disliked_match_is_recorded_separately(self):
+    def test_disliked_match_is_ignored_for_xiaohongshu_reference(self):
         scheduler, entry, _ = self.run_generate(source="favorite_library", disliked="与「不喜欢」记录相似")
-        self.assertEqual("fallback", entry.source)
-        self.assertEqual("reference_disliked", scheduler.last_generation_failure()["code"])
+        self.assertEqual("ok", entry.status)
+        self.assertEqual({}, scheduler.last_generation_failure())
 
     def test_manual_reference_repeat_is_still_honoured_and_no_failure_is_recorded(self):
         scheduler, entry, _ = self.run_generate(source="manual", recent=REPEAT)

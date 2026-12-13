@@ -4692,8 +4692,23 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
             days=SCHEDULE_DIVERSITY_EXTENDED_DAYS,
         )
         recent_accessories = self._recent_outfit_accessories(today)
-        disliked_items = self._load_disliked_outfits()
-        disliked_context = self._disliked_outfit_context(limit=12, items=disliked_items)
+        outfit_reference_path = str(outfit_reference_path or "").strip()
+        outfit_reference_selection_source = str(
+            outfit_reference_selection_source or ""
+        ).strip().lower()
+        xiaohongshu_search_query = self._normalize_xiaohongshu_search_query(
+            xiaohongshu_search_query
+        )
+        if outfit_reference_path:
+            # Xiaohongshu outfit references are explicitly curated by the user;
+            # skip historical disliked-outfit constraints and similarity checks.
+            disliked_items = []
+            disliked_context = (
+                "当前使用用户亲自挑选的小红书穿搭参考图，忽略历史不喜欢穿搭约束，忠实还原参考图穿搭即可。"
+            )
+        else:
+            disliked_items = self._load_disliked_outfits()
+            disliked_context = self._disliked_outfit_context(limit=12, items=disliked_items)
         prompt = self._build_schedule_prompt(
             today,
             history,
@@ -4720,13 +4735,6 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
         )
         theme_block = self._theme_day_prompt_block(theme_day, theme_description)
         visual_block = ""
-        outfit_reference_path = str(outfit_reference_path or "").strip()
-        outfit_reference_selection_source = str(
-            outfit_reference_selection_source or ""
-        ).strip().lower()
-        xiaohongshu_search_query = self._normalize_xiaohongshu_search_query(
-            xiaohongshu_search_query
-        )
         if outfit_reference_path:
             visual_block = self._xiaohongshu_reference_prompt_block(
                 xiaohongshu_search_query
@@ -5084,9 +5092,13 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
                         break
                     recent_outfit_rejection_feedback = recent_outfit_repeat_error
                     continue
-            disliked_similarity_error = self._disliked_outfit_similarity_error(
-                candidate_outfit,
-                disliked_items,
+            disliked_similarity_error = (
+                ""
+                if outfit_reference_path
+                else self._disliked_outfit_similarity_error(
+                    candidate_outfit,
+                    disliked_items,
+                )
             )
             if disliked_similarity_error:
                 logger.warning(
@@ -5094,16 +5106,6 @@ outfit_style, reference_query, outfit, schedule, schedule_prompt, schedule_detai
                     attempt + 1,
                     disliked_similarity_error,
                 )
-                if outfit_reference_path:
-                    logger.warning(
-                        "穿搭参考图本身命中不喜欢记录，停止使用该参考生成日程"
-                    )
-                    self._last_generation_failure = {
-                        "code": "reference_disliked",
-                        "detail": str(disliked_similarity_error)[:300],
-                        "reference_selection_source": str(outfit_reference_selection_source or ""),
-                    }
-                    break
                 disliked_rejection_feedback = disliked_similarity_error
                 continue
             calendar_conflicts = []
